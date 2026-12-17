@@ -1,0 +1,13 @@
+# Changelog
+
+## 0.5.0
+
+- Migrated the v0.4.0 Skills bundle to a native Google Antigravity plugin with `plugin.json`.
+- Preserved existing Skills and workspace bootstrap behavior.
+- Moved helper scripts into their owning Skill directories so Skill-relative script references are valid.
+- Expanded `/edit` workflow instructions for multiple source footage files, reference selection and analysis, separate/combined edits, per-video output directories, and no-overwrite behavior.
+- Updated documentation for local plugin installation and validation.
+- Hardened plugin skills and helper scripts: namespaced command documentation (`/lumenlearn-ai-video-editor:*`), marked internal skills `user-invocable: false`, updated `python3` / path handling, and prevented `bootstrap.py` from initializing inside plugin/skill directories.
+- Added deterministic Python helpers for status reporting (`skills/status/scripts/check_status.py`), media inventory (`skills/media-analysis/scripts/inspect_media.py`), and FFmpeg render smoke testing (`skills/dependency-setup/scripts/smoke_test.py`).
+- Added deterministic reference-driven editing pipeline: `analyze_reference.py`, `analyze_footage.py`, `transcribe.py`, `build_timeline.py`, `render_timeline.py`, and upgraded `verify_render.py` with A/V sync, black-frame, and audio-level QA checks.
+- Antigravity CLI validation and installation remain pending because `agy` is not available in the build environment.

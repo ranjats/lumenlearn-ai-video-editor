@@ -1,0 +1,26 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "lumenlearn-ai-video-editor",
+  "displayName": "LumenLearn AI Video Editor",
+  "version": "0.5.0",
+  "description": "Local-first AI video editing workflows for footage analysis, transcription, narration, rendering and quality checks.",
+  "suggestedPrompts": [
+    "Set up LumenLearn in the currently open video project",
+    "Inspect my footage and references, then create an editing plan",
+    "Check the readiness of my LumenLearn video project"
+  ],
+  "author": {
+    "name": "LumenLearn"
+  },
+  "homepage": "https://github.com/ranjats/lumenlearn-ai-video-editor",
+  "repository": "https://github.com/ranjats/lumenlearn-ai-video-editor",
+  "license": "MIT",
+  "keywords": [
+    "video-editing",
+    "whisper",
+    "tts",
+    "ffmpeg",
+    "local-first",
+    "ai-video"
+  ]
+}

@@ -1,0 +1,30 @@
+---
+name: edit
+description: Edit selected footage using optional visual references, then deliver a checked, editable video project.
+user-invocable: true
+---
+
+# /lumenlearn-ai-video-editor:edit
+
+1. Reuse the workspace selected during `/lumenlearn-ai-video-editor:install`; if unavailable, detect the currently opened project. Never use a hardcoded home-directory path.
+2. Run checks from the `status` Skill (`/lumenlearn-ai-video-editor:status`). If setup is incomplete, invoke the `install` / `dependency-setup` workflow before editing.
+3. Inventory every supported file in `raw-footage/` and `reference/` by running `skills/media-analysis/scripts/inspect_media.py --workspace "<absolute-selected-workspace>" --kind all` with the verified Python 3 executable. For each footage file, show filename, duration, resolution, frame rate, file size, and available audio streams.
+4. If there is exactly one usable footage file, select it by default. If there are multiple files, show the inventory and ask the user which file(s) to edit. Never arbitrarily choose one.
+5. If multiple footage files are selected, ask whether to edit them as separate videos or combine them into one video unless the user's intent is already clear.
+6. Inventory every supported reference file in `reference/`. Show a selectable list of reference videos/images with available metadata. Let the user select one, multiple, or all references; do not silently assume every reference must be used.
+7. Run `skills/media-analysis/scripts/analyze_reference.py` on each selected reference to measure aspect ratio, FPS, shot pacing, audio loudness, and extract representative frames for visual inspection (overall style, transitions, subtitle placement, zoom/effects, graphics/animations, B-roll, audio). Infer likely roles and allow the user to correct them.
+8. Treat references as creative guidance, not material to copy frame-by-frame. Do not reproduce copyrighted assets, logos, music, or exact sequences without permission.
+9. Run `skills/media-analysis/scripts/analyze_footage.py` (silence, scenes, loudness, keep-segments) and `skills/media-analysis/scripts/transcribe.py` (when local Whisper is available) on selected footage. Keep source media read-only.
+10. Generate a proposed edit plan from the selected footage and references. Ask for confirmation only when a meaningful creative choice cannot be inferred; otherwise proceed with clearly stated assumptions.
+11. Give each video/edit job its own safe project name and separate output directories:
+    - Final MP4: `edited-videos/<video-project-name>/`
+    - Editable project/timeline: `project/<video-project-name>/`
+    - Subtitles: `subtitles/<video-project-name>/`
+    - QA reports and logs: `logs/<video-project-name>/`
+12. Before writing outputs, check whether the target project directory already exists. Never overwrite or delete existing outputs without explicit approval. Use a new project name or ask the user.
+13. Build the editable timeline with `skills/editing-render-qa/scripts/build_timeline.py`, refine `project/<video-project-name>/timeline.json` to reflect the edit plan and reference style, and render via `skills/editing-render-qa/scripts/render_timeline.py` (keeping the plugin source immutable).
+14. Run the bundled QA helper [verify_render.py](./scripts/verify_render.py) (`skills/edit/scripts/verify_render.py` in the plugin) using the verified Python 3 executable (`python3` on macOS/Linux, or `python` on Windows) and an **absolute path** to the rendered video: `<python> "<skill-dir>/scripts/verify_render.py" "<absolute-rendered-video-path>" --report-out "<workspace>/logs/<video-project-name>/qa-report.json"`, along with additional playback checks where available.
+15. Repair and rerender correctable failures. Never claim QA passed when a check was unavailable.
+16. Deliver the MP4, editable project, subtitles (if generated), and QA report, with their exact workspace paths.
+
+Keep all media local unless the user explicitly approves cloud processing.
