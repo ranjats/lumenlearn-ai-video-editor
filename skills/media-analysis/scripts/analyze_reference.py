@@ -12,6 +12,7 @@ from pathlib import Path
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 SCENE_TIME_RE = re.compile(r"lavfi\.scd\.time[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+MAFD_RE = re.compile(r"lavfi\.scd\.mafd[:=]\s*([0-9]+(?:\.[0-9]+)?)")
 MEAN_VOL_RE = re.compile(r"mean_volume:\s*([-+]?[0-9]+(?:\.[0-9]+)?)\s*dB")
 MAX_VOL_RE = re.compile(r"max_volume:\s*([-+]?[0-9]+(?:\.[0-9]+)?)\s*dB")
 SILENCE_DUR_RE = re.compile(r"silence_duration:\s*([0-9]+(?:\.[0-9]+)?)")
@@ -100,6 +101,8 @@ def _analyze_video_metrics(path: Path, ffmpeg: str, duration: float | None, has_
     )
     v_log = v_proc.stderr + "\n" + v_proc.stdout
     cut_times = sorted({round(float(m), 3) for m in SCENE_TIME_RE.findall(v_log)})
+    mafd_vals = [float(v) for v in MAFD_RE.findall(v_log)]
+    avg_mafd = round(statistics.mean(mafd_vals), 2) if mafd_vals else None
     y_vals = [float(v) for v in YAVG_RE.findall(v_log)]
     y_lows = [float(v) for v in YLOW_RE.findall(v_log)]
     y_highs = [float(v) for v in YHIGH_RE.findall(v_log)]
@@ -145,6 +148,7 @@ def _analyze_video_metrics(path: Path, ffmpeg: str, duration: float | None, has_
         "cuts_per_minute": cuts_per_min,
         "avg_shot_duration_seconds": avg_shot,
         "pacing": pacing,
+        "avg_motion_energy": avg_mafd,
         "visual_stats": {
             "avg_luma": round(statistics.mean(y_vals), 2) if y_vals else None,
             "luma_spread": round(statistics.mean(spread_vals), 2) if spread_vals else None,
@@ -209,8 +213,15 @@ def analyze_reference(ref_path: Path, frames_dir: Path | None, max_frames: int) 
         profile.update({
             "pacing": "medium",
             "avg_shot_duration_seconds": None,
-            "recommended_transition": "cut",
+            "recommended_transition": "fade",
+            "recommended_transitions": ["smoothleft", "dissolve"],
             "recommended_motion": "gentle_push_in",
+            "recommended_motion_sequence": ["push_in", "pan_right", "pull_out", "punch_in"],
+            "recommended_effects": {
+                "vignette": False,
+                "sharpen": True,
+                "progress_bar": basic["aspect_ratio"] in ("9:16", "1:1", "4:5"),
+            },
             "visual_stats": {
                 "avg_luma": round(statistics.mean(y_vals), 2) if y_vals else None,
                 "luma_spread": round(statistics.mean(spread_vals), 2) if spread_vals else None,
@@ -222,12 +233,38 @@ def analyze_reference(ref_path: Path, frames_dir: Path | None, max_frames: int) 
 
     metrics = _analyze_video_metrics(ref_path, ffmpeg, basic["duration_seconds"], basic["has_audio"])
     profile.update(metrics)
-    profile["recommended_transition"] = "cut" if metrics["pacing"] == "fast" else "crossfade"
+    pacing = metrics["pacing"]
+    motion_energy = metrics.get("avg_motion_energy") or 0.0
+    is_vertical = basic["aspect_ratio"] in ("9:16", "1:1", "4:5")
+
+    if pacing == "fast":
+        transitions = (
+            ["zoomin", "smoothleft", "fadewhite", "slideleft"]
+            if motion_energy >= 4.0
+            else ["smoothleft", "zoomin", "dissolve", "wipeleft"]
+        )
+        motion_seq = ["punch_in", "push_in", "pan_right", "pull_out", "pan_left"]
+    elif pacing == "medium":
+        transitions = ["smoothleft", "dissolve", "circleopen", "fade"]
+        motion_seq = ["push_in", "pan_right", "punch_in", "pull_out"]
+    else:
+        transitions = ["dissolve", "fade", "fadeslow"]
+        motion_seq = ["push_in", "pull_out", "pan_right", "none"]
+
+    avg_luma = (metrics.get("visual_stats") or {}).get("avg_luma")
+    profile["recommended_transition"] = transitions[0]
+    profile["recommended_transitions"] = transitions
     profile["recommended_motion"] = (
-        "punch_in_and_push" if metrics["pacing"] == "fast"
-        else "gentle_push_in" if metrics["pacing"] == "medium"
+        "punch_in_and_push" if pacing == "fast"
+        else "gentle_push_in" if pacing == "medium"
         else "subtle_push"
     )
+    profile["recommended_motion_sequence"] = motion_seq
+    profile["recommended_effects"] = {
+        "vignette": bool(avg_luma is not None and avg_luma < 115.0),
+        "sharpen": True,
+        "progress_bar": bool(is_vertical or pacing == "fast"),
+    }
     profile["recommended_loudness_lufs"] = -14.0 if (
         metrics["audio_profile"].get("mean_volume_db") is not None
         and metrics["audio_profile"]["mean_volume_db"] > -18.0

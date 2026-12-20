@@ -9,8 +9,8 @@ user-invocable: false
 Use the bundled deterministic timeline and rendering helpers inside this Skill directory (`skills/editing-render-qa/scripts/`) with the verified Python 3 executable:
 
 1. **Build editable timeline:** Run [build_timeline.py](./scripts/build_timeline.py) from the footage analysis and reference style profile:
-   `<python> "<skill-dir>/scripts/build_timeline.py" --workspace "<absolute-selected-workspace>" --project "<video-project-name>" --footage "<absolute-footage-path>" --footage-analysis "<workspace>/project/<video-project-name>/footage-analysis.json" [--reference-profile "<workspace>/project/<video-project-name>/reference-style.json"] [--subtitles "<workspace>/subtitles/<video-project-name>/subtitles.srt"]`
-   Inspect and refine `project/<video-project-name>/timeline.json` before rendering (for example, adjusting clip trims, zoom beats, or transitions). Never overwrite existing outputs without explicit approval.
+   `<python> "<skill-dir>/scripts/build_timeline.py" --workspace "<absolute-selected-workspace>" --project "<video-project-name>" --footage "<absolute-footage-path>" --footage-analysis "<workspace>/project/<video-project-name>/footage-analysis.json" [--reference-profile "<workspace>/project/<video-project-name>/reference-style.json"] [--subtitles "<workspace>/subtitles/<video-project-name>/subtitles.srt"] [--title "Title text"]`
+   Inspect and refine `project/<video-project-name>/timeline.json` before rendering (clip trims, `motion` presets `push_in`/`pull_out`/`pan_left`/`pan_right`/`punch_in`, `speed`, per-clip `transition_after` `xfade` names, `effects` `vignette`/`sharpen`/`progress_bar`, and animated `overlays`). Never overwrite existing outputs without explicit approval.
 2. **Render final video:** Run [render_timeline.py](./scripts/render_timeline.py):
    `<python> "<skill-dir>/scripts/render_timeline.py" --timeline "<workspace>/project/<video-project-name>/timeline.json"`
    Verify `render-manifest.json` (including whether subtitles were burned in or soft-muxed based on host `ffmpeg` capabilities).

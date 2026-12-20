@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+DEFAULT_MOTIONS = ["push_in", "pan_right", "punch_in", "pull_out"]
+DEFAULT_TRANSITIONS = ["smoothleft", "dissolve", "zoomin", "fade"]
 
 
 def _safe_project_name(raw: str) -> str:
@@ -57,25 +59,35 @@ def _compute_color_grade(ref_profile: dict | None, footage_analyses: list[dict])
     return {"brightness": brightness, "contrast": contrast, "saturation": saturation}
 
 
-def _beat_motion(pacing: str, idx: int) -> tuple[str, float]:
-    if pacing == "fast":
-        return ("punch_in", 1.14) if idx % 2 == 1 else ("push_in", 1.08)
-    if pacing == "medium":
-        return ("push_in", 1.08) if idx % 2 == 0 else ("punch_in", 1.11)
-    return ("push_in", 1.06) if idx % 2 == 0 else ("none", 1.0)
+def _motion_params(motion: str, pacing: str) -> float:
+    if motion == "none":
+        return 1.0
+    if motion == "punch_in":
+        return 1.18 if pacing == "fast" else 1.14
+    if motion in ("push_in", "pull_out", "pan_left", "pan_right"):
+        return 1.16 if pacing == "fast" else 1.12
+    return 1.12
 
 
-def _split_long_segment(start: float, end: float, max_len: float, pacing: str, beat_offset: int) -> list[dict]:
+def _split_long_segment(
+    start: float,
+    end: float,
+    max_len: float,
+    pacing: str,
+    motion_seq: list[str],
+    beat_offset: int,
+) -> list[dict]:
     """Split a continuous segment into paced visual beats matching reference rhythm."""
     dur = end - start
     if dur <= max_len or max_len <= 0:
-        motion, zf = _beat_motion(pacing, beat_offset)
+        motion = motion_seq[beat_offset % len(motion_seq)]
         return [{
             "start": round(start, 3),
             "end": round(end, 3),
             "motion": motion,
             "zoom": motion != "none",
-            "zoom_factor": zf,
+            "zoom_factor": _motion_params(motion, pacing),
+            "speed": 1.0,
         }]
 
     parts = []
@@ -83,15 +95,16 @@ def _split_long_segment(start: float, end: float, max_len: float, pacing: str, b
     idx = beat_offset
     while cur < end - 0.35:
         nxt = min(end, cur + max_len)
-        if end - nxt < 0.8:
+        if end - nxt < 1.1:
             nxt = end
-        motion, zf = _beat_motion(pacing, idx)
+        motion = motion_seq[idx % len(motion_seq)]
         parts.append({
             "start": round(cur, 3),
             "end": round(nxt, 3),
             "motion": motion,
             "zoom": motion != "none",
-            "zoom_factor": zf,
+            "zoom_factor": _motion_params(motion, pacing),
+            "speed": 1.0,
         })
         cur = nxt
         idx += 1
@@ -108,6 +121,7 @@ def build_timeline(
     music_path: Path | None,
     voiceover_path: Path | None,
     fit_mode: str | None,
+    title_text: str | None,
 ) -> dict:
     """Create a structured, editable timeline dictionary guided by the reference profile."""
     pacing = (ref_profile or {}).get("pacing", "medium")
@@ -120,13 +134,18 @@ def build_timeline(
     if fit_mode is None:
         fit_mode = "cover" if aspect_ratio in ("9:16", "1:1", "4:5") else "contain"
 
+    trans_dur = 0.35 if pacing == "fast" else (0.45 if pacing == "medium" else 0.55)
     avg_shot = (ref_profile or {}).get("avg_shot_duration_seconds")
     if pacing == "fast":
-        max_beat = max(2.0, min(3.5, float(avg_shot or 2.6)))
+        max_beat = max(2.2, min(3.5, float(avg_shot or 2.6)))
     elif pacing == "medium":
-        max_beat = max(4.0, min(6.5, float(avg_shot or 5.0)))
+        max_beat = max(3.5, min(6.0, float(avg_shot or 4.5)))
     else:
-        max_beat = max(7.5, min(11.0, float(avg_shot or 9.0)))
+        max_beat = max(6.5, min(10.0, float(avg_shot or 8.0)))
+
+    motion_seq = (ref_profile or {}).get("recommended_motion_sequence") or DEFAULT_MOTIONS
+    transitions = (ref_profile or {}).get("recommended_transitions") or DEFAULT_TRANSITIONS
+    rec_effects = (ref_profile or {}).get("recommended_effects") or {}
 
     analysis_by_path = {
         str(Path(a["footage_path"]).resolve()): a
@@ -152,7 +171,9 @@ def build_timeline(
             raise ValueError(f"Missing duration/keep_segments for footage: {f_path}")
 
         for seg in raw_segs:
-            beats = _split_long_segment(float(seg["start"]), float(seg["end"]), max_beat, pacing, beat_idx)
+            beats = _split_long_segment(
+                float(seg["start"]), float(seg["end"]), max_beat, pacing, motion_seq, beat_idx
+            )
             beat_idx += len(beats)
             for b in beats:
                 clips.append({
@@ -161,32 +182,44 @@ def build_timeline(
                     "start": b["start"],
                     "end": b["end"],
                     "duration": round(b["end"] - b["start"], 3),
+                    "speed": b["speed"],
                     "motion": b["motion"],
                     "zoom": b["zoom"],
                     "zoom_factor": b["zoom_factor"],
+                    "transition_after": "none",
                 })
 
-    has_non_contiguous_jump = any(
-        clips[i]["source"] != clips[i - 1]["source"]
-        or abs(clips[i]["start"] - clips[i - 1]["end"]) > 0.25
-        for i in range(1, len(clips))
+    for i in range(len(clips) - 1):
+        clips[i]["transition_after"] = transitions[i % len(transitions)]
+
+    can_xfade = (
+        len(clips) > 1
+        and all(c["duration"] >= trans_dur * 2.5 for c in clips)
     )
-    transition = (
-        "crossfade"
-        if (pacing != "fast" and has_non_contiguous_jump and len(clips) > 1)
-        else "cut"
-    )
+    transition_mode = "xfade" if can_xfade else "cut"
 
     color_grade = _compute_color_grade(ref_profile, footage_analyses)
-    edited_dur = round(sum(c["duration"] for c in clips), 3)
-    trimmed_silence = round(max(0.0, raw_total_dur - edited_dur), 3) if raw_total_dur > 0 else 0.0
+    overlap_total = trans_dur * (len(clips) - 1) if can_xfade else 0.0
+    edited_dur = round(max(0.0, sum(c["duration"] for c in clips) - overlap_total), 3)
+    trimmed_silence = round(max(0.0, raw_total_dur - sum(c["duration"] for c in clips)), 3) if raw_total_dur > 0 else 0.0
+
+    overlays: list[dict] = []
+    if title_text:
+        overlays.append({
+            "type": "lower_third",
+            "text": title_text,
+            "start": 0.4,
+            "end": min(4.0, max(1.8, edited_dur - 0.5)),
+            "position": "bottom" if aspect_ratio != "9:16" else "top",
+            "animation": "slide_up",
+        })
 
     output_video = workspace / "edited-videos" / project_name / "final.mp4"
     subtitles_dir = workspace / "subtitles" / project_name
     logs_dir = workspace / "logs" / project_name
 
     return {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "project_name": project_name,
         "workspace": str(workspace),
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -195,8 +228,8 @@ def build_timeline(
             "pacing": pacing,
             "avg_shot_duration_seconds": avg_shot,
             "aspect_ratio": aspect_ratio,
-            "recommended_motion": (ref_profile or {}).get("recommended_motion"),
-            "transition": transition,
+            "recommended_motion_sequence": motion_seq,
+            "recommended_transitions": transitions,
         },
         "summary_vs_raw": {
             "raw_total_duration_seconds": round(raw_total_dur, 3),
@@ -204,17 +237,23 @@ def build_timeline(
             "trimmed_silence_seconds": trimmed_silence,
             "clip_count": len(clips),
             "motion_clip_count": sum(1 for c in clips if c["motion"] != "none"),
+            "transition_count": (len(clips) - 1) if can_xfade else 0,
         },
         "render_settings": {
             "target_width": target_w,
             "target_height": target_h,
             "target_fps": target_fps,
             "fit_mode": fit_mode,
-            "transition": transition,
-            "transition_duration": 0.35 if transition == "crossfade" else 0.0,
+            "transition": transition_mode,
+            "transition_duration": trans_dur if can_xfade else 0.0,
             "fade_in_seconds": 0.35,
             "fade_out_seconds": 0.45,
             "color_grade": color_grade,
+            "effects": {
+                "vignette": bool(rec_effects.get("vignette", False)),
+                "sharpen": bool(rec_effects.get("sharpen", True)),
+                "progress_bar": bool(rec_effects.get("progress_bar", aspect_ratio in ("9:16", "1:1", "4:5") or pacing == "fast")),
+            },
             "loudness_lufs": loudness_lufs,
             "burn_subtitles": True,
         },
@@ -229,6 +268,7 @@ def build_timeline(
             "srt_path": str(subtitles_path.resolve()) if subtitles_path else None,
             "subtitles_dir": str(subtitles_dir),
         },
+        "overlays": overlays,
         "outputs": {
             "final_video": str(output_video),
             "logs_dir": str(logs_dir),
@@ -259,6 +299,7 @@ def main() -> int:
     parser.add_argument("--subtitles", default=None, help="Optional path to .srt subtitles file.")
     parser.add_argument("--music", default=None, help="Optional path to background music audio file.")
     parser.add_argument("--voiceover", default=None, help="Optional path to voiceover audio file.")
+    parser.add_argument("--title", default=None, help="Optional animated title/lower-third overlay text.")
     parser.add_argument("--fit-mode", choices=("cover", "contain"), default=None,
                         help="Override aspect-ratio fit mode (default inferred from reference).")
     parser.add_argument("--overwrite", action="store_true",
@@ -295,7 +336,7 @@ def main() -> int:
         timeline = build_timeline(
             workspace, project_name, footage_paths, ref_profile,
             [a for a in analyses if a is not None],
-            sub_path, music_path, vo_path, args.fit_mode,
+            sub_path, music_path, vo_path, args.fit_mode, args.title,
         )
         project_dir.mkdir(parents=True, exist_ok=True)
         timeline_path.write_text(json.dumps(timeline, indent=2), encoding="utf-8")
@@ -305,6 +346,7 @@ def main() -> int:
             "clip_count": len(timeline["clips"]),
             "summary_vs_raw": timeline["summary_vs_raw"],
             "color_grade": timeline["render_settings"]["color_grade"],
+            "effects": timeline["render_settings"]["effects"],
             "final_video": timeline["outputs"]["final_video"],
         }, indent=2))
         return 0

@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Render an editable LumenLearn timeline.json to MP4 using FFmpeg."""
+"""Render an editable LumenLearn timeline.json with transitions, motion, effects, and overlays."""
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+SRT_TIME_RE = re.compile(
+    r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
+)
 
 
 def _ffmpeg_has_filter(ffmpeg: str, filter_name: str) -> bool:
@@ -29,14 +35,20 @@ def _escape_filter_path(path: Path) -> str:
     return str(path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
 
+def _clip_effective_duration(clip: dict) -> float:
+    speed = max(0.5, min(2.0, float(clip.get("speed", 1.0))))
+    return max(0.1, (float(clip["end"]) - float(clip["start"])) / speed)
+
+
 def _build_video_filter(idx: int, clip: dict, width: int, height: int, fps: int, fit_mode: str) -> str:
     start = float(clip["start"])
     end = float(clip["end"])
-    dur = max(0.2, end - start)
+    speed = max(0.5, min(2.0, float(clip.get("speed", 1.0))))
+    dur = _clip_effective_duration(clip)
     motion = clip.get("motion")
     if motion is None:
         motion = "punch_in" if clip.get("zoom") else "none"
-    zoom_factor = float(clip.get("zoom_factor", 1.10))
+    zoom_factor = float(clip.get("zoom_factor", 1.14))
 
     if fit_mode == "cover":
         scale_crop = (
@@ -49,11 +61,9 @@ def _build_video_filter(idx: int, clip: dict, width: int, height: int, fps: int,
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
         )
 
-    parts = [
-        f"trim=start={start}:end={end}",
-        "setpts=PTS-STARTPTS",
-        scale_crop,
-    ]
+    pts_expr = "PTS-STARTPTS" if speed == 1.0 else f"(PTS-STARTPTS)/{speed:.4f}"
+    parts = [f"trim=start={start}:end={end}", f"setpts={pts_expr}", scale_crop]
+
     if motion == "punch_in" and zoom_factor > 1.0:
         parts.append(
             f"scale=trunc(iw*{zoom_factor}/2)*2:trunc(ih*{zoom_factor}/2)*2,"
@@ -66,6 +76,22 @@ def _build_video_filter(idx: int, clip: dict, width: int, height: int, fps: int,
             f"h='trunc({height}*(1+{delta}*min(1,t/{dur:.3f}))/2)*2':eval=frame,"
             f"crop={width}:{height}"
         )
+    elif motion == "pull_out" and zoom_factor > 1.0:
+        delta = round(zoom_factor - 1.0, 4)
+        parts.append(
+            f"scale=w='trunc({width}*({zoom_factor:.4f}-{delta}*min(1,t/{dur:.3f}))/2)*2':"
+            f"h='trunc({height}*({zoom_factor:.4f}-{delta}*min(1,t/{dur:.3f}))/2)*2':eval=frame,"
+            f"crop={width}:{height}"
+        )
+    elif motion == "pan_right" and zoom_factor > 1.0:
+        sw = int(width * zoom_factor) // 2 * 2
+        sh = int(height * zoom_factor) // 2 * 2
+        parts.append(f"scale={sw}:{sh},crop={width}:{height}:'(iw-{width})*min(1,t/{dur:.3f})':(ih-{height})/2")
+    elif motion == "pan_left" and zoom_factor > 1.0:
+        sw = int(width * zoom_factor) // 2 * 2
+        sh = int(height * zoom_factor) // 2 * 2
+        parts.append(f"scale={sw}:{sh},crop={width}:{height}:'(iw-{width})*(1-min(1,t/{dur:.3f}))':(ih-{height})/2")
+
     parts.extend([f"fps={fps}", "setsar=1", "format=yuv420p"])
     return f"[{idx}:v]" + ",".join(parts) + f"[v{idx}]"
 
@@ -73,7 +99,8 @@ def _build_video_filter(idx: int, clip: dict, width: int, height: int, fps: int,
 def _build_audio_filter(idx: int, clip: dict, has_audio: bool, gain: float) -> tuple[str, str]:
     start = float(clip["start"])
     end = float(clip["end"])
-    dur = max(0.05, end - start)
+    speed = max(0.5, min(2.0, float(clip.get("speed", 1.0))))
+    dur = _clip_effective_duration(clip)
     if has_audio:
         chain = (
             f"[{idx}:a]atrim=start={start}:end={end},"
@@ -81,6 +108,8 @@ def _build_audio_filter(idx: int, clip: dict, has_audio: bool, gain: float) -> t
             "aresample=44100,"
             "aformat=sample_fmts=fltp:channel_layouts=stereo"
         )
+        if speed != 1.0:
+            chain += f",atempo={speed:.4f}"
         if gain != 1.0:
             chain += f",volume={gain}"
         return f"{chain}[a{idx}]", f"[a{idx}]"
@@ -89,6 +118,115 @@ def _build_audio_filter(idx: int, clip: dict, has_audio: bool, gain: float) -> t
         f"aformat=sample_fmts=fltp:channel_layouts=stereo[a{idx}]",
         f"[a{idx}]",
     )
+
+
+def _srt_to_seconds(h: str, m: str, s: str, ms: str) -> float:
+    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+
+
+def _parse_srt_overlays(srt_path: Path, total_dur: float) -> list[dict]:
+    overlays = []
+    blocks = re.split(r"\r?\n\s*\r?\n", srt_path.read_text(encoding="utf-8").strip())
+    for block in blocks:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if len(lines) < 2:
+            continue
+        m = None
+        text_start = 1
+        for i, ln in enumerate(lines[:2]):
+            m = SRT_TIME_RE.search(ln)
+            if m:
+                text_start = i + 1
+                break
+        if not m or text_start >= len(lines):
+            continue
+        st = _srt_to_seconds(*m.groups()[:4])
+        en = min(total_dur, _srt_to_seconds(*m.groups()[4:]))
+        txt = " ".join(lines[text_start:])
+        if txt and en > st >= 0 and st < total_dur:
+            overlays.append({
+                "type": "caption",
+                "text": txt,
+                "start": round(st, 3),
+                "end": round(en, 3),
+                "position": "bottom",
+                "animation": "pop",
+            })
+    return overlays
+
+
+def _load_pil_font(size: int):
+    from PIL import ImageFont  # type: ignore
+
+    for candidate in (
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+    ):
+        if Path(candidate).is_file():
+            try:
+                return ImageFont.truetype(candidate, size=size)
+            except Exception:
+                pass
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _wrap_text(draw, text: str, font, max_w: int) -> str:
+    words = text.split()
+    if not words:
+        return ""
+    lines = [words[0]]
+    for w in words[1:]:
+        test = f"{lines[-1]} {w}"
+        bbox = draw.textbbox((0, 0), test, font=font)
+        if (bbox[2] - bbox[0]) <= max_w:
+            lines[-1] = test
+        else:
+            lines.append(w)
+    return "\n".join(lines)
+
+
+def _render_overlay_png(ov: dict, width: int, height: int, out_png: Path) -> tuple[int, int]:
+    from PIL import Image, ImageDraw  # type: ignore
+
+    ov_type = ov.get("type", "lower_third")
+    font_size = max(20, int(height * (0.042 if ov_type == "caption" else 0.045)))
+    font = _load_pil_font(font_size)
+
+    dummy = Image.new("RGBA", (10, 10))
+    d0 = ImageDraw.Draw(dummy)
+    wrapped = _wrap_text(d0, str(ov.get("text", "")), font, int(width * 0.80))
+    bbox = d0.multiline_textbbox((0, 0), wrapped, font=font, spacing=6)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+    pad_x = max(20, int(font_size * 0.7))
+    pad_y = max(12, int(font_size * 0.45))
+    accent_w = 8 if ov_type in ("lower_third", "title") else 0
+    box_w = min(width - 20, tw + pad_x * 2 + accent_w)
+    box_h = th + pad_y * 2
+
+    img = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    bg = (16, 20, 30, 215) if ov_type != "caption" else (12, 14, 20, 220)
+    draw.rounded_rectangle([(0, 0), (box_w - 1, box_h - 1)], radius=14, fill=bg)
+    if accent_w:
+        draw.rounded_rectangle([(0, 0), (accent_w + 4, box_h - 1)], radius=6, fill=(255, 90, 54, 255))
+
+    draw.multiline_text(
+        (pad_x + accent_w - bbox[0], pad_y - bbox[1]),
+        wrapped,
+        font=font,
+        fill=(255, 255, 255, 255),
+        align="center" if ov_type == "caption" else "left",
+        spacing=6,
+    )
+    img.save(out_png, format="PNG")
+    return box_w, box_h
 
 
 def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
@@ -113,7 +251,7 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
     height = int(rs.get("target_height", 1080))
     fps = int(rs.get("target_fps", 30))
     fit_mode = rs.get("fit_mode", "contain")
-    transition = rs.get("transition", "cut")
+    transition_mode = rs.get("transition", "cut")
     trans_dur = float(rs.get("transition_duration", 0.35))
     fade_in = float(rs.get("fade_in_seconds", 0.0))
     fade_out = float(rs.get("fade_out_seconds", 0.0))
@@ -121,6 +259,10 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
     brightness = float(color_grade.get("brightness", 0.0))
     contrast = float(color_grade.get("contrast", 1.0))
     saturation = float(color_grade.get("saturation", 1.0))
+    effects_cfg = rs.get("effects") or {}
+    use_vignette = bool(effects_cfg.get("vignette", False))
+    use_sharpen = bool(effects_cfg.get("sharpen", False))
+    use_progress_bar = bool(effects_cfg.get("progress_bar", False))
     loudness = float(rs.get("loudness_lufs", -16.0))
     burn_subs_requested = bool(rs.get("burn_subtitles", True))
 
@@ -135,138 +277,224 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
     if srt_path and not srt_path.is_file():
         raise FileNotFoundError(f"Subtitles file not found: {srt_path}")
 
-    cmd: list[str] = [ffmpeg, "-y" if overwrite else "-n", "-v", "error"]
-    audio_cache: dict[Path, bool] = {}
-    filter_parts: list[str] = []
+    has_pillow = False
+    try:
+        import PIL  # noqa: F401
+        has_pillow = True
+    except ImportError:
+        has_pillow = False
 
-    for idx, clip in enumerate(clips):
-        src = Path(clip["source"]).expanduser().resolve()
-        if not src.is_file():
-            raise FileNotFoundError(f"Clip source not found: {src}")
-        if src not in audio_cache:
-            audio_cache[src] = _probe_has_audio(ffprobe, src)
-        cmd.extend(["-i", str(src)])
-        filter_parts.append(_build_video_filter(idx, clip, width, height, fps, fit_mode))
-        a_expr, _ = _build_audio_filter(idx, clip, audio_cache[src], src_gain)
-        filter_parts.append(a_expr)
+    with tempfile.TemporaryDirectory(prefix="lumenlearn_render_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        cmd: list[str] = [ffmpeg, "-y" if overwrite else "-n", "-v", "error"]
+        audio_cache: dict[Path, bool] = {}
+        filter_parts: list[str] = []
 
-    next_input_idx = len(clips)
-    vo_idx = None
-    if vo_path:
-        if not vo_path.is_file():
-            raise FileNotFoundError(f"Voiceover file not found: {vo_path}")
-        cmd.extend(["-i", str(vo_path)])
-        vo_idx = next_input_idx
-        next_input_idx += 1
+        for idx, clip in enumerate(clips):
+            src = Path(clip["source"]).expanduser().resolve()
+            if not src.is_file():
+                raise FileNotFoundError(f"Clip source not found: {src}")
+            if src not in audio_cache:
+                audio_cache[src] = _probe_has_audio(ffprobe, src)
+            cmd.extend(["-i", str(src)])
+            filter_parts.append(_build_video_filter(idx, clip, width, height, fps, fit_mode))
+            a_expr, _ = _build_audio_filter(idx, clip, audio_cache[src], src_gain)
+            filter_parts.append(a_expr)
 
-    music_idx = None
-    if music_path:
-        if not music_path.is_file():
-            raise FileNotFoundError(f"Music file not found: {music_path}")
-        cmd.extend(["-stream_loop", "-1", "-i", str(music_path)])
-        music_idx = next_input_idx
-        next_input_idx += 1
+        next_input_idx = len(clips)
+        vo_idx = None
+        if vo_path:
+            if not vo_path.is_file():
+                raise FileNotFoundError(f"Voiceover file not found: {vo_path}")
+            cmd.extend(["-i", str(vo_path)])
+            vo_idx = next_input_idx
+            next_input_idx += 1
 
-    can_xfade = (
-        transition == "crossfade"
-        and len(clips) > 1
-        and trans_dur > 0
-        and all((float(c["end"]) - float(c["start"])) >= (trans_dur * 2.5) for c in clips)
-    )
+        music_idx = None
+        if music_path:
+            if not music_path.is_file():
+                raise FileNotFoundError(f"Music file not found: {music_path}")
+            cmd.extend(["-stream_loop", "-1", "-i", str(music_path)])
+            music_idx = next_input_idx
+            next_input_idx += 1
 
-    if can_xfade:
-        v_prev = "[v0]"
-        a_prev = "[a0]"
-        cum_dur = float(clips[0]["end"]) - float(clips[0]["start"])
-        for i in range(1, len(clips)):
-            offset = max(0.0, cum_dur - trans_dur)
-            v_next = f"[vx{i}]"
-            a_next = f"[ax{i}]"
-            filter_parts.append(f"{v_prev}[v{i}]xfade=transition=fade:duration={trans_dur}:offset={offset:.3f}{v_next}")
-            filter_parts.append(f"{a_prev}[a{i}]acrossfade=d={trans_dur}{a_next}")
-            v_prev, a_prev = v_next, a_next
-            cum_dur = offset + (float(clips[i]["end"]) - float(clips[i]["start"]))
-        v_main, a_main = v_prev, a_prev
-        total_dur = cum_dur
-    else:
-        concat_inputs = "".join(f"[v{i}][a{i}]" for i in range(len(clips)))
-        filter_parts.append(f"{concat_inputs}concat=n={len(clips)}:v=1:a=1[vcat][acat]")
-        v_main, a_main = "[vcat]", "[acat]"
-        total_dur = sum(float(c["end"]) - float(c["start"]) for c in clips)
-
-    # Apply reference-matched color grade + start/end fades on video
-    v_post: list[str] = []
-    color_applied = (brightness != 0.0 or contrast != 1.0 or saturation != 1.0)
-    if color_applied:
-        v_post.append(f"eq=brightness={brightness}:contrast={contrast}:saturation={saturation}")
-    apply_fades = total_dur > (fade_in + fade_out + 0.3)
-    if apply_fades and fade_in > 0:
-        v_post.append(f"fade=t=in:st=0:d={fade_in:.3f}")
-    if apply_fades and fade_out > 0:
-        v_post.append(f"fade=t=out:st={max(0.0, total_dur - fade_out):.3f}:d={fade_out:.3f}")
-    if v_post:
-        filter_parts.append(f"{v_main}" + ",".join(v_post) + "[vpost]")
-        v_main = "[vpost]"
-
-    # Mix optional voiceover and background music + loudness + audio fade
-    mix_labels = [a_main]
-    if vo_idx is not None:
-        filter_parts.append(
-            f"[{vo_idx}:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
-            "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[avo]"
+        can_xfade = (
+            transition_mode in ("xfade", "crossfade")
+            and len(clips) > 1
+            and trans_dur > 0
+            and all(_clip_effective_duration(c) >= (trans_dur * 2.5) for c in clips)
         )
-        mix_labels.append("[avo]")
-    if music_idx is not None:
-        filter_parts.append(
-            f"[{music_idx}:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
-            f"aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={music_vol}[amusic]"
-        )
-        mix_labels.append("[amusic]")
 
-    a_post = f"loudnorm=I={loudness}:TP=-1.5:LRA=11"
-    if apply_fades and fade_in > 0:
-        a_post += f",afade=t=in:st=0:d={fade_in:.3f}"
-    if apply_fades and fade_out > 0:
-        a_post += f",afade=t=out:st={max(0.0, total_dur - fade_out):.3f}:d={fade_out:.3f}"
-
-    if len(mix_labels) > 1:
-        filter_parts.append(
-            "".join(mix_labels) + f"amix=inputs={len(mix_labels)}:duration=first:dropout_transition=2,{a_post}[aout]"
-        )
-    else:
-        filter_parts.append(f"{a_main}{a_post}[aout]")
-
-    # Subtitle handling: burn-in if libass subtitles filter is compiled, else soft-mux mov_text
-    subtitle_mode = "none"
-    srt_input_idx = None
-    if srt_path:
-        if burn_subs_requested and _ffmpeg_has_filter(ffmpeg, "subtitles"):
-            escaped = _escape_filter_path(srt_path)
-            filter_parts.append(f"{v_main}subtitles='{escaped}'[vout]")
-            v_main = "[vout]"
-            subtitle_mode = "burned_in"
+        transitions_applied: list[str] = []
+        if can_xfade:
+            v_prev = "[v0]"
+            a_prev = "[a0]"
+            cum_dur = _clip_effective_duration(clips[0])
+            for i in range(1, len(clips)):
+                t_name = clips[i - 1].get("transition_after", "smoothleft")
+                if t_name == "none":
+                    t_name = "fade"
+                transitions_applied.append(t_name)
+                offset = max(0.0, cum_dur - trans_dur)
+                v_next = f"[vx{i}]"
+                a_next = f"[ax{i}]"
+                filter_parts.append(
+                    f"{v_prev}[v{i}]xfade=transition={t_name}:duration={trans_dur}:offset={offset:.3f}{v_next}"
+                )
+                filter_parts.append(f"{a_prev}[a{i}]acrossfade=d={trans_dur}{a_next}")
+                v_prev, a_prev = v_next, a_next
+                cum_dur = offset + _clip_effective_duration(clips[i])
+            v_main, a_main = v_prev, a_prev
+            total_dur = cum_dur
         else:
-            cmd.extend(["-i", str(srt_path)])
-            srt_input_idx = next_input_idx
-            subtitle_mode = "soft_muxed_mov_text"
+            concat_inputs = "".join(f"[v{i}][a{i}]" for i in range(len(clips)))
+            filter_parts.append(f"{concat_inputs}concat=n={len(clips)}:v=1:a=1[vcat][acat]")
+            v_main, a_main = "[vcat]", "[acat]"
+            total_dur = sum(_clip_effective_duration(c) for c in clips)
 
-    cmd.extend([
-        "-filter_complex", ";".join(filter_parts),
-        "-map", v_main,
-        "-map", "[aout]",
-    ])
-    if srt_input_idx is not None:
-        cmd.extend(["-map", f"{srt_input_idx}:0", "-c:s", "mov_text"])
+        # Post-processing: color grade, sharpen, vignette, fades
+        v_post: list[str] = []
+        color_applied = (brightness != 0.0 or contrast != 1.0 or saturation != 1.0)
+        if color_applied:
+            v_post.append(f"eq=brightness={brightness}:contrast={contrast}:saturation={saturation}")
+        if use_sharpen:
+            v_post.append("unsharp=5:5:0.7:5:5:0.0")
+        if use_vignette:
+            v_post.append("vignette=PI/5")
+        apply_fades = total_dur > (fade_in + fade_out + 0.3)
+        if apply_fades and fade_in > 0:
+            v_post.append(f"fade=t=in:st=0:d={fade_in:.3f}")
+        if apply_fades and fade_out > 0:
+            v_post.append(f"fade=t=out:st={max(0.0, total_dur - fade_out):.3f}:d={fade_out:.3f}")
+        if v_post:
+            filter_parts.append(f"{v_main}" + ",".join(v_post) + "[vpost]")
+            v_main = "[vpost]"
 
-    cmd.extend([
-        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-        str(out_video),
-    ])
+        # Animated progress bar overlay
+        if use_progress_bar and total_dur > 0.2:
+            bar_h = max(4, int(height * 0.006))
+            cmd.extend(["-f", "lavfi", "-i", f"color=c=0xFF5A36@0.9:s={width}x{bar_h}:r={fps}:d={total_dur:.3f}"])
+            bar_idx = next_input_idx
+            next_input_idx += 1
+            filter_parts.append(
+                f"{v_main}[{bar_idx}:v]overlay=x='-W+(W*t/{total_dur:.3f})':y=H-{bar_h}:shortest=1,format=yuv420p[vbar]"
+            )
+            v_main = "[vbar]"
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if proc.returncode != 0 or not out_video.is_file():
-        raise RuntimeError(f"FFmpeg render failed: {proc.stderr.strip()}")
+        # Subtitles + animated Pillow overlays
+        libass_available = _ffmpeg_has_filter(ffmpeg, "subtitles")
+        overlays = list(tl.get("overlays") or [])
+        subtitle_mode = "none"
+        srt_input_idx = None
+
+        if srt_path:
+            if burn_subs_requested and libass_available:
+                escaped = _escape_filter_path(srt_path)
+                filter_parts.append(f"{v_main}subtitles='{escaped}'[vsub]")
+                v_main = "[vsub]"
+                subtitle_mode = "burned_in_libass"
+            else:
+                if burn_subs_requested and has_pillow:
+                    overlays.extend(_parse_srt_overlays(srt_path, total_dur))
+                    subtitle_mode = "burned_in_pillow_and_mov_text"
+                else:
+                    subtitle_mode = "soft_muxed_mov_text"
+                cmd.extend(["-i", str(srt_path)])
+                srt_input_idx = next_input_idx
+                next_input_idx += 1
+
+        overlays_rendered = 0
+        overlays_skipped_missing_pillow = 0
+        if overlays:
+            if not has_pillow:
+                overlays_skipped_missing_pillow = len(overlays)
+            else:
+                for ov_i, ov in enumerate(overlays):
+                    text = str(ov.get("text", "")).strip()
+                    st = float(ov.get("start", 0.0))
+                    en = min(total_dur, float(ov.get("end", total_dur)))
+                    if not text or en <= st or st >= total_dur:
+                        continue
+                    png_path = tmp_path / f"ov_{ov_i:03d}.png"
+                    bw, bh = _render_overlay_png(ov, width, height, png_path)
+                    cmd.extend(["-loop", "1", "-t", f"{en + 0.2:.3f}", "-i", str(png_path)])
+                    ov_in = next_input_idx
+                    next_input_idx += 1
+
+                    pos = ov.get("position", "bottom")
+                    x_pos = max(10, int((width - bw) / 2))
+                    if pos == "top":
+                        y_pos = max(12, int(height * 0.08))
+                    elif pos == "center":
+                        y_pos = max(12, int((height - bh) / 2))
+                    else:
+                        y_pos = max(12, int(height - bh - height * 0.09))
+
+                    anim = ov.get("animation", "fade")
+                    y_expr = (
+                        f"'{y_pos}+max(0,1-(t-{st:.3f})/0.30)*40'"
+                        if anim == "slide_up"
+                        else str(y_pos)
+                    )
+                    ov_lbl = f"[ovf{ov_i}]"
+                    out_lbl = f"[vov{ov_i}]"
+                    fade_d = min(0.20, max(0.05, (en - st) / 3.0))
+                    filter_parts.append(
+                        f"[{ov_in}:v]format=rgba,fade=t=in:st={st:.3f}:d={fade_d:.3f}:alpha=1,"
+                        f"fade=t=out:st={max(st, en - fade_d):.3f}:d={fade_d:.3f}:alpha=1{ov_lbl}"
+                    )
+                    filter_parts.append(
+                        f"{v_main}{ov_lbl}overlay=x={x_pos}:y={y_expr}:enable='between(t,{st:.3f},{en:.3f})',"
+                        f"format=yuv420p{out_lbl}"
+                    )
+                    v_main = out_lbl
+                    overlays_rendered += 1
+
+        # Mix audio tracks
+        mix_labels = [a_main]
+        if vo_idx is not None:
+            filter_parts.append(
+                f"[{vo_idx}:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+                "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[avo]"
+            )
+            mix_labels.append("[avo]")
+        if music_idx is not None:
+            filter_parts.append(
+                f"[{music_idx}:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={music_vol}[amusic]"
+            )
+            mix_labels.append("[amusic]")
+
+        a_post = f"loudnorm=I={loudness}:TP=-1.5:LRA=11"
+        if apply_fades and fade_in > 0:
+            a_post += f",afade=t=in:st=0:d={fade_in:.3f}"
+        if apply_fades and fade_out > 0:
+            a_post += f",afade=t=out:st={max(0.0, total_dur - fade_out):.3f}:d={fade_out:.3f}"
+
+        if len(mix_labels) > 1:
+            filter_parts.append(
+                "".join(mix_labels) + f"amix=inputs={len(mix_labels)}:duration=first:dropout_transition=2,{a_post}[aout]"
+            )
+        else:
+            filter_parts.append(f"{a_main}{a_post}[aout]")
+
+        cmd.extend([
+            "-filter_complex", ";".join(filter_parts),
+            "-map", v_main,
+            "-map", "[aout]",
+        ])
+        if srt_input_idx is not None:
+            cmd.extend(["-map", f"{srt_input_idx}:0", "-c:s", "mov_text"])
+
+        cmd.extend([
+            "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            str(out_video),
+        ])
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if proc.returncode != 0 or not out_video.is_file():
+            raise RuntimeError(f"FFmpeg render failed: {proc.stderr.strip()}")
 
     motion_clips = sum(1 for c in clips if c.get("motion", "punch_in" if c.get("zoom") else "none") != "none")
     manifest = {
@@ -277,9 +505,17 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
         "edited_duration_seconds": round(total_dur, 3),
         "clip_count": len(clips),
         "motion_clips_count": motion_clips,
-        "color_grade_applied": color_grade if color_applied else None,
-        "fade_in_out_seconds": [fade_in, fade_out] if apply_fades else [0.0, 0.0],
-        "transition_used": "crossfade" if can_xfade else "cut",
+        "transitions_applied": transitions_applied,
+        "effects_applied": {
+            "color_grade": color_grade if color_applied else None,
+            "sharpen": use_sharpen,
+            "vignette": use_vignette,
+            "progress_bar": use_progress_bar,
+            "fade_in_out_seconds": [fade_in, fade_out] if apply_fades else [0.0, 0.0],
+        },
+        "overlays_rendered": overlays_rendered,
+        "overlays_skipped_missing_pillow": overlays_skipped_missing_pillow,
+        "transition_used": "xfade" if can_xfade else "cut",
         "subtitle_mode": subtitle_mode,
         "srt_path": str(srt_path) if srt_path else None,
         "target_resolution": f"{width}x{height}",
