@@ -178,13 +178,13 @@ All scripts use Python's standard library plus `ffmpeg`/`ffprobe` and live insid
 - `status`: [check_status.py](./skills/status/scripts/check_status.py) — checks workspace readiness, tools, Python compatibility, and reports.
 - `dependency-setup`: [smoke_test.py](./skills/dependency-setup/scripts/smoke_test.py) — renders and verifies a synthetic 1-second MP4 via FFmpeg/FFprobe, inspects Whisper/TTS importability, and writes `logs/setup-report.json`.
 - `media-analysis`:
-  - [inspect_media.py](./skills/media-analysis/scripts/inspect_media.py) — inventories `raw-footage/` and `reference/` with `ffprobe` metadata.
-  - [analyze_reference.py](./skills/media-analysis/scripts/analyze_reference.py) — measures reference resolution, aspect ratio, FPS, cut pacing, loudness, visual stats, and extracts sample frames.
+  - [inspect_media.py](./skills/media-analysis/scripts/inspect_media.py) — inventories `raw-footage/`, `reference/`, `assets/`, `music/`, `sound/`, `voiceover/`, and `subtitles/` with `ffprobe` metadata.
+  - [analyze_reference.py](./skills/media-analysis/scripts/analyze_reference.py) — measures reference resolution, aspect ratio, FPS, cut pacing, motion energy, loudness, visual stats, and extracts sample frames.
   - [analyze_footage.py](./skills/media-analysis/scripts/analyze_footage.py) — detects silence intervals, scene changes, loudness, and active keep-segments.
   - [transcribe.py](./skills/media-analysis/scripts/transcribe.py) — runs local Whisper (`faster-whisper` or `whisper`) to emit `.srt` and `transcript.json`.
 - `editing-render-qa`:
-  - [build_timeline.py](./skills/editing-render-qa/scripts/build_timeline.py) — generates editable `project/<name>/timeline.json` guided by footage analysis and reference style (motion beats, per-clip `xfade` transitions, color grade, effects, and title/lower-third overlays).
-  - [render_timeline.py](./skills/editing-render-qa/scripts/render_timeline.py) — renders `timeline.json` via FFmpeg (`push_in`/`pull_out`/`pan_left`/`pan_right`/`punch_in` motion, per-clip `xfade` transitions, color grading, `unsharp`/`vignette`, animated progress bar, animated Pillow RGBA title & caption overlays when Pillow is installed, music/voiceover mixing, loudness normalization, and subtitles).
+  - [build_timeline.py](./skills/editing-render-qa/scripts/build_timeline.py) — generates editable `project/<name>/timeline.json` guided by footage analysis, reference style, optional `--broll`, `--logo`, `--sticker`, `--sfx`, `--music`, `--voiceover`, `--subtitles`, and `--title`.
+  - [render_timeline.py](./skills/editing-render-qa/scripts/render_timeline.py) — renders `timeline.json` via FFmpeg (`push_in`/`pull_out`/`pan_left`/`pan_right`/`punch_in` motion, per-clip `xfade` transitions, color grading, `unsharp`/`vignette`, animated progress bar, corner `logo` watermarks, animated PNG `image_overlay` stickers, Pillow text/caption overlays, transition `sfx_events` + music/voiceover mixing, loudness normalization, and subtitles).
 - `edit`: [verify_render.py](./skills/edit/scripts/verify_render.py) — verifies rendered output streams, A/V duration alignment, non-black frames, and audio levels, and saves `qa-report.json`.
 
 ---

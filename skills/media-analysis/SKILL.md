@@ -10,6 +10,7 @@ Use the bundled Python helpers inside this Skill directory (`skills/media-analys
 
 1. **Inventory candidate files:** Run [inspect_media.py](./scripts/inspect_media.py):
    `<python> "<skill-dir>/scripts/inspect_media.py" --workspace "<absolute-selected-workspace>" --kind all`
+   This inventories `raw-footage/`, `reference/`, `assets/`, `music/`, `sound/`, `voiceover/`, and `subtitles/`.
 2. **Analyze selected reference video(s)/image(s):** Run [analyze_reference.py](./scripts/analyze_reference.py):
    `<python> "<skill-dir>/scripts/analyze_reference.py" --reference "<absolute-ref-path>" --frames-dir "<workspace>/logs/<video-project-name>/ref-frames" --out "<workspace>/project/<video-project-name>/reference-style.json"`
    Combine the measured style metrics (resolution, aspect ratio, FPS, cut pacing, audio loudness) with visual review of the extracted frames (subtitle placement, graphics, transitions) to infer reference roles while allowing user correction. Treat references as creative guidance, not assets to copy.

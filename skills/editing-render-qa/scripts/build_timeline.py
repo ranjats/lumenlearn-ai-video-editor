@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Build an editable timeline.json from footage analysis and a reference style profile."""
+"""Build an editable timeline.json from footage analysis, reference style, and workspace assets."""
 from __future__ import annotations
 
 import argparse
 import json
 import re
+import shutil
 import statistics
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,6 +21,23 @@ def _safe_project_name(raw: str) -> str:
     if not cleaned:
         raise ValueError("Project name must contain at least one alphanumeric character.")
     return cleaned
+
+
+def _probe_duration(path: Path) -> float | None:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    proc = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path)],
+        capture_output=True, text=True, timeout=15,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        val = json.loads(proc.stdout or "{}").get("format", {}).get("duration")
+        return round(float(val), 3) if val not in (None, "N/A") else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _compute_color_grade(ref_profile: dict | None, footage_analyses: list[dict]) -> dict:
@@ -111,15 +130,46 @@ def _split_long_segment(
     return parts
 
 
+def _parse_sticker_spec(raw: str, edited_dur: float, idx: int, total_stickers: int) -> dict:
+    """Parse `<path>` or `<path>@<start>-<end>` into an image_overlay entry."""
+    if "@" in raw:
+        path_part, win = raw.rsplit("@", 1)
+        st_s, en_s = win.split("-", 1)
+        st, en = float(st_s), float(en_s)
+    else:
+        path_part = raw
+        slot = max(1.2, (edited_dur - 0.6) / max(1, total_stickers))
+        st = round(0.4 + idx * slot, 3)
+        en = round(min(edited_dur - 0.2, st + min(3.0, slot * 0.85)), 3)
+
+    img_path = Path(path_part).expanduser().resolve()
+    if not img_path.is_file():
+        raise FileNotFoundError(f"Sticker/asset file not found: {img_path}")
+    return {
+        "type": "image_overlay",
+        "path": str(img_path),
+        "start": max(0.0, round(st, 3)),
+        "end": max(0.2, round(en, 3)),
+        "position": "top_right",
+        "width_ratio": 0.22,
+        "animation": "slide_up",
+    }
+
+
 def build_timeline(
     workspace: Path,
     project_name: str,
     footage_paths: list[Path],
+    broll_paths: list[Path],
     ref_profile: dict | None,
     footage_analyses: list[dict],
     subtitles_path: Path | None,
     music_path: Path | None,
     voiceover_path: Path | None,
+    logo_path: Path | None,
+    logo_position: str,
+    sticker_specs: list[str],
+    sfx_paths: list[Path],
     fit_mode: str | None,
     title_text: str | None,
 ) -> dict:
@@ -153,14 +203,14 @@ def build_timeline(
         if a.get("footage_path")
     }
 
-    clips: list[dict] = []
+    main_clips: list[dict] = []
     raw_total_dur = 0.0
     beat_idx = 0
 
     for f_path in footage_paths:
         resolved = str(f_path.resolve())
         analysis = analysis_by_path.get(resolved)
-        dur_val = (analysis or {}).get("duration_seconds")
+        dur_val = (analysis or {}).get("duration_seconds") or _probe_duration(f_path)
         if dur_val:
             raw_total_dur += float(dur_val)
         if analysis and analysis.get("keep_segments"):
@@ -176,8 +226,8 @@ def build_timeline(
             )
             beat_idx += len(beats)
             for b in beats:
-                clips.append({
-                    "id": f"clip_{len(clips) + 1:03d}",
+                main_clips.append({
+                    "role": "main",
                     "source": resolved,
                     "start": b["start"],
                     "end": b["end"],
@@ -186,11 +236,45 @@ def build_timeline(
                     "motion": b["motion"],
                     "zoom": b["zoom"],
                     "zoom_factor": b["zoom_factor"],
-                    "transition_after": "none",
                 })
 
-    for i in range(len(clips) - 1):
-        clips[i]["transition_after"] = transitions[i % len(transitions)]
+    # Interleave optional B-roll clips cleanly between main beats
+    broll_clips: list[dict] = []
+    for b_idx, bp in enumerate(broll_paths):
+        b_dur = _probe_duration(bp)
+        if not b_dur or b_dur <= 0:
+            raise ValueError(f"Could not probe duration for B-roll clip: {bp}")
+        use_dur = min(b_dur, max(2.0, max_beat))
+        motion = motion_seq[(beat_idx + b_idx) % len(motion_seq)]
+        broll_clips.append({
+            "role": "broll",
+            "source": str(bp.resolve()),
+            "start": 0.0,
+            "end": round(use_dur, 3),
+            "duration": round(use_dur, 3),
+            "speed": 1.0,
+            "motion": motion,
+            "zoom": motion != "none",
+            "zoom_factor": _motion_params(motion, pacing),
+        })
+
+    clips: list[dict] = []
+    if broll_clips:
+        b_cursor = 0
+        for idx, mc in enumerate(main_clips):
+            clips.append(mc)
+            if idx % 2 == 0 and b_cursor < len(broll_clips):
+                clips.append(broll_clips[b_cursor])
+                b_cursor += 1
+        while b_cursor < len(broll_clips):
+            clips.append(broll_clips[b_cursor])
+            b_cursor += 1
+    else:
+        clips = main_clips
+
+    for i, c in enumerate(clips):
+        c["id"] = f"clip_{i + 1:03d}"
+        c["transition_after"] = transitions[i % len(transitions)] if i < len(clips) - 1 else "none"
 
     can_xfade = (
         len(clips) > 1
@@ -201,7 +285,24 @@ def build_timeline(
     color_grade = _compute_color_grade(ref_profile, footage_analyses)
     overlap_total = trans_dur * (len(clips) - 1) if can_xfade else 0.0
     edited_dur = round(max(0.0, sum(c["duration"] for c in clips) - overlap_total), 3)
-    trimmed_silence = round(max(0.0, raw_total_dur - sum(c["duration"] for c in clips)), 3) if raw_total_dur > 0 else 0.0
+    trimmed_silence = round(max(0.0, raw_total_dur - sum(c["duration"] for c in main_clips)), 3) if raw_total_dur > 0 else 0.0
+
+    # Place transition SFX events automatically at cut/xfade boundaries
+    sfx_events: list[dict] = []
+    if sfx_paths and len(clips) > 1:
+        cum = 0.0
+        for i in range(len(clips) - 1):
+            cum += clips[i]["duration"]
+            boundary = max(0.0, cum - (trans_dur if can_xfade else 0.0))
+            sfx_file = sfx_paths[i % len(sfx_paths)]
+            sfx_events.append({
+                "path": str(sfx_file.resolve()),
+                "offset_seconds": round(boundary, 3),
+                "volume": 0.45,
+                "transition": clips[i]["transition_after"],
+            })
+            if can_xfade:
+                cum -= trans_dur
 
     overlays: list[dict] = []
     if title_text:
@@ -213,13 +314,24 @@ def build_timeline(
             "position": "bottom" if aspect_ratio != "9:16" else "top",
             "animation": "slide_up",
         })
+    for idx, spec in enumerate(sticker_specs):
+        overlays.append(_parse_sticker_spec(spec, edited_dur, idx, len(sticker_specs)))
+
+    logo_cfg = None
+    if logo_path:
+        logo_cfg = {
+            "path": str(logo_path.resolve()),
+            "position": logo_position,
+            "scale_width_ratio": 0.14,
+            "opacity": 0.85,
+        }
 
     output_video = workspace / "edited-videos" / project_name / "final.mp4"
     subtitles_dir = workspace / "subtitles" / project_name
     logs_dir = workspace / "logs" / project_name
 
     return {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "project_name": project_name,
         "workspace": str(workspace),
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -236,8 +348,10 @@ def build_timeline(
             "edited_duration_seconds": edited_dur,
             "trimmed_silence_seconds": trimmed_silence,
             "clip_count": len(clips),
+            "broll_clip_count": len(broll_clips),
             "motion_clip_count": sum(1 for c in clips if c["motion"] != "none"),
             "transition_count": (len(clips) - 1) if can_xfade else 0,
+            "sfx_count": len(sfx_events),
         },
         "render_settings": {
             "target_width": target_w,
@@ -263,7 +377,9 @@ def build_timeline(
             "voiceover_path": str(voiceover_path.resolve()) if voiceover_path else None,
             "music_path": str(music_path.resolve()) if music_path else None,
             "music_volume": 0.16,
+            "sfx_events": sfx_events,
         },
+        "logo": logo_cfg,
         "subtitles": {
             "srt_path": str(subtitles_path.resolve()) if subtitles_path else None,
             "subtitles_dir": str(subtitles_dir),
@@ -292,6 +408,8 @@ def main() -> int:
     parser.add_argument("--project", required=True, help="Safe project name for isolated output folders.")
     parser.add_argument("--footage", required=True, action="append",
                         help="Path to raw footage file (repeat for multi-clip combine).")
+    parser.add_argument("--broll", action="append", default=[],
+                        help="Optional B-roll cutaway video clip (repeatable).")
     parser.add_argument("--footage-analysis", action="append", default=[],
                         help="Path to JSON output from analyze_footage.py (repeat matching --footage).")
     parser.add_argument("--reference-profile", default=None,
@@ -299,6 +417,13 @@ def main() -> int:
     parser.add_argument("--subtitles", default=None, help="Optional path to .srt subtitles file.")
     parser.add_argument("--music", default=None, help="Optional path to background music audio file.")
     parser.add_argument("--voiceover", default=None, help="Optional path to voiceover audio file.")
+    parser.add_argument("--logo", default=None, help="Optional logo/watermark image path from assets/.")
+    parser.add_argument("--logo-position", choices=("top_right", "top_left", "bottom_right", "bottom_left"),
+                        default="top_right", help="Corner position for logo watermark.")
+    parser.add_argument("--sticker", action="append", default=[],
+                        help="Optional PNG/image overlay from assets/ as <path> or <path>@<start>-<end>.")
+    parser.add_argument("--sfx", action="append", default=[],
+                        help="Optional transition sound effect audio file from sound/ (repeatable).")
     parser.add_argument("--title", default=None, help="Optional animated title/lower-third overlay text.")
     parser.add_argument("--fit-mode", choices=("cover", "contain"), default=None,
                         help="Override aspect-ratio fit mode (default inferred from reference).")
@@ -323,9 +448,15 @@ def main() -> int:
             return 2
 
         footage_paths = [Path(p).expanduser().resolve() for p in args.footage]
-        for fp in footage_paths:
+        broll_paths = [Path(p).expanduser().resolve() for p in args.broll]
+        sfx_paths = [Path(p).expanduser().resolve() for p in args.sfx]
+        for fp in (*footage_paths, *broll_paths, *sfx_paths):
             if not fp.is_file():
-                raise FileNotFoundError(f"Footage file not found: {fp}")
+                raise FileNotFoundError(f"Media file not found: {fp}")
+
+        logo_path = Path(args.logo).expanduser().resolve() if args.logo else None
+        if logo_path and not logo_path.is_file():
+            raise FileNotFoundError(f"Logo file not found: {logo_path}")
 
         ref_profile = _load_json(args.reference_profile)
         analyses = [_load_json(p) for p in args.footage_analysis if p]
@@ -334,9 +465,10 @@ def main() -> int:
         vo_path = Path(args.voiceover).expanduser().resolve() if args.voiceover else None
 
         timeline = build_timeline(
-            workspace, project_name, footage_paths, ref_profile,
+            workspace, project_name, footage_paths, broll_paths, ref_profile,
             [a for a in analyses if a is not None],
-            sub_path, music_path, vo_path, args.fit_mode, args.title,
+            sub_path, music_path, vo_path, logo_path, args.logo_position,
+            args.sticker, sfx_paths, args.fit_mode, args.title,
         )
         project_dir.mkdir(parents=True, exist_ok=True)
         timeline_path.write_text(json.dumps(timeline, indent=2), encoding="utf-8")
@@ -347,6 +479,8 @@ def main() -> int:
             "summary_vs_raw": timeline["summary_vs_raw"],
             "color_grade": timeline["render_settings"]["color_grade"],
             "effects": timeline["render_settings"]["effects"],
+            "logo_configured": bool(timeline["logo"]),
+            "overlays_configured": len(timeline["overlays"]),
             "final_video": timeline["outputs"]["final_video"],
         }, indent=2))
         return 0

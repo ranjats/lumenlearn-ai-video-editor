@@ -11,6 +11,7 @@ from pathlib import Path
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+SUBTITLE_EXTS = {".srt", ".vtt", ".ass"}
 
 
 def _parse_fps(rate_str: str | None) -> float | None:
@@ -37,6 +38,8 @@ def _media_kind(ext: str) -> str | None:
         return "audio"
     if low in IMAGE_EXTS:
         return "image"
+    if low in SUBTITLE_EXTS:
+        return "subtitle"
     return None
 
 
@@ -123,8 +126,12 @@ def _scan_folder(folder: Path, allowed_kinds: set[str], ffprobe: str | None) -> 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", required=True, help="Path to the user-selected video project workspace.")
-    parser.add_argument("--kind", choices=("all", "footage", "reference"), default="all",
-                        help="Which media folder(s) to inventory.")
+    parser.add_argument(
+        "--kind",
+        choices=("all", "footage", "reference", "assets", "music", "sound", "voiceover", "subtitles"),
+        default="all",
+        help="Which media folder(s) to inventory.",
+    )
     args = parser.parse_args()
 
     workspace = Path(args.workspace).expanduser().resolve()
@@ -142,6 +149,16 @@ def main() -> int:
         result["raw_footage"] = _scan_folder(workspace / "raw-footage", {"video", "audio"}, ffprobe)
     if args.kind in ("all", "reference"):
         result["reference"] = _scan_folder(workspace / "reference", {"video", "image"}, ffprobe)
+    if args.kind in ("all", "assets"):
+        result["assets"] = _scan_folder(workspace / "assets", {"image", "video"}, ffprobe)
+    if args.kind in ("all", "music"):
+        result["music"] = _scan_folder(workspace / "music", {"audio"}, ffprobe)
+    if args.kind in ("all", "sound"):
+        result["sound"] = _scan_folder(workspace / "sound", {"audio"}, ffprobe)
+    if args.kind in ("all", "voiceover"):
+        result["voiceover"] = _scan_folder(workspace / "voiceover", {"audio"}, ffprobe)
+    if args.kind in ("all", "subtitles"):
+        result["subtitles"] = _scan_folder(workspace / "subtitles", {"subtitle"}, None)
 
     print(json.dumps(result, indent=2))
     return 0

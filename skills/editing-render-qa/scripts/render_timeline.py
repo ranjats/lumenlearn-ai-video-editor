@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render an editable LumenLearn timeline.json with transitions, motion, effects, and overlays."""
+"""Render an editable LumenLearn timeline.json with transitions, motion, effects, assets, and SFX."""
 from __future__ import annotations
 
 import argparse
@@ -191,7 +191,7 @@ def _wrap_text(draw, text: str, font, max_w: int) -> str:
     return "\n".join(lines)
 
 
-def _render_overlay_png(ov: dict, width: int, height: int, out_png: Path) -> tuple[int, int]:
+def _render_text_overlay_png(ov: dict, width: int, height: int, out_png: Path) -> None:
     from PIL import Image, ImageDraw  # type: ignore
 
     ov_type = ov.get("type", "lower_third")
@@ -226,7 +226,27 @@ def _render_overlay_png(ov: dict, width: int, height: int, out_png: Path) -> tup
         spacing=6,
     )
     img.save(out_png, format="PNG")
-    return box_w, box_h
+
+
+def _overlay_xy_expr(position: str, animation: str, start: float) -> tuple[str, str]:
+    if position == "top":
+        x_expr, y_base = "(W-w)/2", "H*0.08"
+    elif position == "center":
+        x_expr, y_base = "(W-w)/2", "(H-h)/2"
+    elif position == "top_right":
+        x_expr, y_base = "W-w-W*0.04", "H*0.06"
+    elif position == "top_left":
+        x_expr, y_base = "W*0.04", "H*0.06"
+    elif position == "bottom_right":
+        x_expr, y_base = "W-w-W*0.04", "H-h-H*0.08"
+    elif position == "bottom_left":
+        x_expr, y_base = "W*0.04", "H-h-H*0.08"
+    else:
+        x_expr, y_base = "(W-w)/2", "H-h-H*0.09"
+
+    if animation == "slide_up":
+        return x_expr, f"'{y_base}+max(0,1-(t-{start:.3f})/0.30)*40'"
+    return x_expr, f"'{y_base}'"
 
 
 def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
@@ -271,6 +291,8 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
     vo_path = Path(audio_cfg["voiceover_path"]) if audio_cfg.get("voiceover_path") else None
     music_path = Path(audio_cfg["music_path"]) if audio_cfg.get("music_path") else None
     music_vol = float(audio_cfg.get("music_volume", 0.16))
+    sfx_events = list(audio_cfg.get("sfx_events") or [])
+    logo_cfg = tl.get("logo")
 
     sub_cfg = tl.get("subtitles", {})
     srt_path = Path(sub_cfg["srt_path"]) if sub_cfg.get("srt_path") else None
@@ -381,7 +403,24 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
             )
             v_main = "[vbar]"
 
-        # Subtitles + animated Pillow overlays
+        # Logo watermark overlay (from assets/, no Pillow required)
+        logo_applied = False
+        if logo_cfg and logo_cfg.get("path"):
+            l_path = Path(logo_cfg["path"]).expanduser().resolve()
+            if not l_path.is_file():
+                raise FileNotFoundError(f"Logo file not found: {l_path}")
+            cmd.extend(["-loop", "1", "-t", f"{total_dur + 0.2:.3f}", "-i", str(l_path)])
+            logo_in = next_input_idx
+            next_input_idx += 1
+            lw = max(32, int(width * float(logo_cfg.get("scale_width_ratio", 0.14))) // 2 * 2)
+            opacity = max(0.1, min(1.0, float(logo_cfg.get("opacity", 0.85))))
+            lx, ly = _overlay_xy_expr(logo_cfg.get("position", "top_right"), "none", 0.0)
+            filter_parts.append(f"[{logo_in}:v]scale={lw}:-1,format=rgba,colorchannelmixer=aa={opacity:.2f}[vlogo]")
+            filter_parts.append(f"{v_main}[vlogo]overlay=x='{lx}':y={ly}:shortest=1,format=yuv420p[vwithlogo]")
+            v_main = "[vwithlogo]"
+            logo_applied = True
+
+        # Subtitles + animated overlays (text overlays use Pillow; image_overlay works with pure FFmpeg)
         libass_available = _ffmpeg_has_filter(ffmpeg, "subtitles")
         overlays = list(tl.get("overlays") or [])
         subtitle_mode = "none"
@@ -403,54 +442,71 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
                 srt_input_idx = next_input_idx
                 next_input_idx += 1
 
-        overlays_rendered = 0
+        text_overlays_rendered = 0
+        image_overlays_rendered = 0
         overlays_skipped_missing_pillow = 0
-        if overlays:
+
+        for ov_i, ov in enumerate(overlays):
+            st = float(ov.get("start", 0.0))
+            en = min(total_dur, float(ov.get("end", total_dur)))
+            if en <= st or st >= total_dur:
+                continue
+
+            ov_type = ov.get("type", "lower_third")
+            if ov_type == "image_overlay":
+                img_path = Path(ov["path"]).expanduser().resolve()
+                if not img_path.is_file():
+                    raise FileNotFoundError(f"Overlay asset not found: {img_path}")
+                cmd.extend(["-loop", "1", "-t", f"{en + 0.2:.3f}", "-i", str(img_path)])
+                ov_in = next_input_idx
+                next_input_idx += 1
+                target_iw = max(48, int(width * float(ov.get("width_ratio", 0.22))) // 2 * 2)
+                fade_d = min(0.20, max(0.05, (en - st) / 3.0))
+                ov_lbl = f"[ovf{ov_i}]"
+                out_lbl = f"[vov{ov_i}]"
+                filter_parts.append(
+                    f"[{ov_in}:v]scale={target_iw}:-1,format=rgba,"
+                    f"fade=t=in:st={st:.3f}:d={fade_d:.3f}:alpha=1,"
+                    f"fade=t=out:st={max(st, en - fade_d):.3f}:d={fade_d:.3f}:alpha=1{ov_lbl}"
+                )
+                x_expr, y_expr = _overlay_xy_expr(ov.get("position", "top_right"), ov.get("animation", "slide_up"), st)
+                filter_parts.append(
+                    f"{v_main}{ov_lbl}overlay=x='{x_expr}':y={y_expr}:enable='between(t,{st:.3f},{en:.3f})',"
+                    f"format=yuv420p{out_lbl}"
+                )
+                v_main = out_lbl
+                image_overlays_rendered += 1
+                continue
+
+            text = str(ov.get("text", "")).strip()
+            if not text:
+                continue
             if not has_pillow:
-                overlays_skipped_missing_pillow = len(overlays)
-            else:
-                for ov_i, ov in enumerate(overlays):
-                    text = str(ov.get("text", "")).strip()
-                    st = float(ov.get("start", 0.0))
-                    en = min(total_dur, float(ov.get("end", total_dur)))
-                    if not text or en <= st or st >= total_dur:
-                        continue
-                    png_path = tmp_path / f"ov_{ov_i:03d}.png"
-                    bw, bh = _render_overlay_png(ov, width, height, png_path)
-                    cmd.extend(["-loop", "1", "-t", f"{en + 0.2:.3f}", "-i", str(png_path)])
-                    ov_in = next_input_idx
-                    next_input_idx += 1
+                overlays_skipped_missing_pillow += 1
+                continue
 
-                    pos = ov.get("position", "bottom")
-                    x_pos = max(10, int((width - bw) / 2))
-                    if pos == "top":
-                        y_pos = max(12, int(height * 0.08))
-                    elif pos == "center":
-                        y_pos = max(12, int((height - bh) / 2))
-                    else:
-                        y_pos = max(12, int(height - bh - height * 0.09))
+            png_path = tmp_path / f"ov_{ov_i:03d}.png"
+            _render_text_overlay_png(ov, width, height, png_path)
+            cmd.extend(["-loop", "1", "-t", f"{en + 0.2:.3f}", "-i", str(png_path)])
+            ov_in = next_input_idx
+            next_input_idx += 1
 
-                    anim = ov.get("animation", "fade")
-                    y_expr = (
-                        f"'{y_pos}+max(0,1-(t-{st:.3f})/0.30)*40'"
-                        if anim == "slide_up"
-                        else str(y_pos)
-                    )
-                    ov_lbl = f"[ovf{ov_i}]"
-                    out_lbl = f"[vov{ov_i}]"
-                    fade_d = min(0.20, max(0.05, (en - st) / 3.0))
-                    filter_parts.append(
-                        f"[{ov_in}:v]format=rgba,fade=t=in:st={st:.3f}:d={fade_d:.3f}:alpha=1,"
-                        f"fade=t=out:st={max(st, en - fade_d):.3f}:d={fade_d:.3f}:alpha=1{ov_lbl}"
-                    )
-                    filter_parts.append(
-                        f"{v_main}{ov_lbl}overlay=x={x_pos}:y={y_expr}:enable='between(t,{st:.3f},{en:.3f})',"
-                        f"format=yuv420p{out_lbl}"
-                    )
-                    v_main = out_lbl
-                    overlays_rendered += 1
+            x_expr, y_expr = _overlay_xy_expr(ov.get("position", "bottom"), ov.get("animation", "fade"), st)
+            ov_lbl = f"[ovf{ov_i}]"
+            out_lbl = f"[vov{ov_i}]"
+            fade_d = min(0.20, max(0.05, (en - st) / 3.0))
+            filter_parts.append(
+                f"[{ov_in}:v]format=rgba,fade=t=in:st={st:.3f}:d={fade_d:.3f}:alpha=1,"
+                f"fade=t=out:st={max(st, en - fade_d):.3f}:d={fade_d:.3f}:alpha=1{ov_lbl}"
+            )
+            filter_parts.append(
+                f"{v_main}{ov_lbl}overlay=x='{x_expr}':y={y_expr}:enable='between(t,{st:.3f},{en:.3f})',"
+                f"format=yuv420p{out_lbl}"
+            )
+            v_main = out_lbl
+            text_overlays_rendered += 1
 
-        # Mix audio tracks
+        # Mix voiceover, background music, and transition SFX
         mix_labels = [a_main]
         if vo_idx is not None:
             filter_parts.append(
@@ -465,6 +521,28 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
             )
             mix_labels.append("[amusic]")
 
+        sfx_mixed = 0
+        for s_i, sfx in enumerate(sfx_events):
+            off = float(sfx.get("offset_seconds", 0.0))
+            if off < 0 or off >= total_dur:
+                continue
+            s_path = Path(sfx["path"]).expanduser().resolve()
+            if not s_path.is_file():
+                raise FileNotFoundError(f"SFX file not found: {s_path}")
+            cmd.extend(["-i", str(s_path)])
+            s_in = next_input_idx
+            next_input_idx += 1
+            delay_ms = int(round(off * 1000))
+            vol = float(sfx.get("volume", 0.45))
+            rem = max(0.05, total_dur - off)
+            filter_parts.append(
+                f"[{s_in}:a]atrim=0:{rem:.3f},asetpts=PTS-STARTPTS,"
+                f"aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"volume={vol},adelay={delay_ms}|{delay_ms}[asfx{s_i}]"
+            )
+            mix_labels.append(f"[asfx{s_i}]")
+            sfx_mixed += 1
+
         a_post = f"loudnorm=I={loudness}:TP=-1.5:LRA=11"
         if apply_fades and fade_in > 0:
             a_post += f",afade=t=in:st=0:d={fade_in:.3f}"
@@ -473,7 +551,7 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
 
         if len(mix_labels) > 1:
             filter_parts.append(
-                "".join(mix_labels) + f"amix=inputs={len(mix_labels)}:duration=first:dropout_transition=2,{a_post}[aout]"
+                "".join(mix_labels) + f"amix=inputs={len(mix_labels)}:duration=first:dropout_transition=2:normalize=0,{a_post}[aout]"
             )
         else:
             filter_parts.append(f"{a_main}{a_post}[aout]")
@@ -513,8 +591,12 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
             "progress_bar": use_progress_bar,
             "fade_in_out_seconds": [fade_in, fade_out] if apply_fades else [0.0, 0.0],
         },
-        "overlays_rendered": overlays_rendered,
+        "logo_applied": logo_applied,
+        "overlays_rendered": text_overlays_rendered + image_overlays_rendered,
+        "text_overlays_rendered": text_overlays_rendered,
+        "image_overlays_rendered": image_overlays_rendered,
         "overlays_skipped_missing_pillow": overlays_skipped_missing_pillow,
+        "sfx_events_mixed": sfx_mixed,
         "transition_used": "xfade" if can_xfade else "cut",
         "subtitle_mode": subtitle_mode,
         "srt_path": str(srt_path) if srt_path else None,
