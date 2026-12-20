@@ -26,7 +26,30 @@ ffprobe -version
 
 ## Step 1: Install the Plugin in Antigravity
 
-Choose **one** of the installation methods below.
+### First: Install Antigravity CLI (`agy`) if Not Installed
+
+Skip this if you already have `agy` (`agy --version` works) or prefer **Option C (Manual Install)** below.
+
+- **macOS / Linux:**
+  ```bash
+  curl -fsSL https://antigravity.google/cli/install.sh | bash
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  irm https://antigravity.google/cli/install.ps1 | iex
+  ```
+- **Windows (CMD):**
+  ```cmd
+  curl -fsSL https://antigravity.google/cli/install.cmd -o install.cmd && install.cmd && del install.cmd
+  ```
+
+Verify `agy` is available (open a new terminal window if needed):
+
+```bash
+agy --version
+```
+
+Choose **one** of the plugin installation methods below.
 
 ### Option A — Install from GitHub (using `agy` CLI)
 
