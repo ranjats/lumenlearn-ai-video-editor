@@ -32,8 +32,11 @@ def _escape_filter_path(path: Path) -> str:
 def _build_video_filter(idx: int, clip: dict, width: int, height: int, fps: int, fit_mode: str) -> str:
     start = float(clip["start"])
     end = float(clip["end"])
-    zoom = bool(clip.get("zoom", False))
-    zoom_factor = float(clip.get("zoom_factor", 1.08))
+    dur = max(0.2, end - start)
+    motion = clip.get("motion")
+    if motion is None:
+        motion = "punch_in" if clip.get("zoom") else "none"
+    zoom_factor = float(clip.get("zoom_factor", 1.10))
 
     if fit_mode == "cover":
         scale_crop = (
@@ -51,9 +54,16 @@ def _build_video_filter(idx: int, clip: dict, width: int, height: int, fps: int,
         "setpts=PTS-STARTPTS",
         scale_crop,
     ]
-    if zoom and zoom_factor > 1.0:
+    if motion == "punch_in" and zoom_factor > 1.0:
         parts.append(
             f"scale=trunc(iw*{zoom_factor}/2)*2:trunc(ih*{zoom_factor}/2)*2,"
+            f"crop={width}:{height}"
+        )
+    elif motion == "push_in" and zoom_factor > 1.0:
+        delta = round(zoom_factor - 1.0, 4)
+        parts.append(
+            f"scale=w='trunc({width}*(1+{delta}*min(1,t/{dur:.3f}))/2)*2':"
+            f"h='trunc({height}*(1+{delta}*min(1,t/{dur:.3f}))/2)*2':eval=frame,"
             f"crop={width}:{height}"
         )
     parts.extend([f"fps={fps}", "setsar=1", "format=yuv420p"])
@@ -74,7 +84,6 @@ def _build_audio_filter(idx: int, clip: dict, has_audio: bool, gain: float) -> t
         if gain != 1.0:
             chain += f",volume={gain}"
         return f"{chain}[a{idx}]", f"[a{idx}]"
-    # Generate matching silence if a video clip has no audio stream
     return (
         f"anullsrc=r=44100:cl=stereo:d={dur:.3f},"
         f"aformat=sample_fmts=fltp:channel_layouts=stereo[a{idx}]",
@@ -106,6 +115,12 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
     fit_mode = rs.get("fit_mode", "contain")
     transition = rs.get("transition", "cut")
     trans_dur = float(rs.get("transition_duration", 0.35))
+    fade_in = float(rs.get("fade_in_seconds", 0.0))
+    fade_out = float(rs.get("fade_out_seconds", 0.0))
+    color_grade = rs.get("color_grade") or {}
+    brightness = float(color_grade.get("brightness", 0.0))
+    contrast = float(color_grade.get("contrast", 1.0))
+    saturation = float(color_grade.get("saturation", 1.0))
     loudness = float(rs.get("loudness_lufs", -16.0))
     burn_subs_requested = bool(rs.get("burn_subtitles", True))
 
@@ -179,7 +194,21 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
         v_main, a_main = "[vcat]", "[acat]"
         total_dur = sum(float(c["end"]) - float(c["start"]) for c in clips)
 
-    # Mix optional voiceover and background music
+    # Apply reference-matched color grade + start/end fades on video
+    v_post: list[str] = []
+    color_applied = (brightness != 0.0 or contrast != 1.0 or saturation != 1.0)
+    if color_applied:
+        v_post.append(f"eq=brightness={brightness}:contrast={contrast}:saturation={saturation}")
+    apply_fades = total_dur > (fade_in + fade_out + 0.3)
+    if apply_fades and fade_in > 0:
+        v_post.append(f"fade=t=in:st=0:d={fade_in:.3f}")
+    if apply_fades and fade_out > 0:
+        v_post.append(f"fade=t=out:st={max(0.0, total_dur - fade_out):.3f}:d={fade_out:.3f}")
+    if v_post:
+        filter_parts.append(f"{v_main}" + ",".join(v_post) + "[vpost]")
+        v_main = "[vpost]"
+
+    # Mix optional voiceover and background music + loudness + audio fade
     mix_labels = [a_main]
     if vo_idx is not None:
         filter_parts.append(
@@ -194,12 +223,18 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
         )
         mix_labels.append("[amusic]")
 
+    a_post = f"loudnorm=I={loudness}:TP=-1.5:LRA=11"
+    if apply_fades and fade_in > 0:
+        a_post += f",afade=t=in:st=0:d={fade_in:.3f}"
+    if apply_fades and fade_out > 0:
+        a_post += f",afade=t=out:st={max(0.0, total_dur - fade_out):.3f}:d={fade_out:.3f}"
+
     if len(mix_labels) > 1:
         filter_parts.append(
-            "".join(mix_labels) + f"amix=inputs={len(mix_labels)}:duration=first:dropout_transition=2,loudnorm=I={loudness}:TP=-1.5:LRA=11[aout]"
+            "".join(mix_labels) + f"amix=inputs={len(mix_labels)}:duration=first:dropout_transition=2,{a_post}[aout]"
         )
     else:
-        filter_parts.append(f"{a_main}loudnorm=I={loudness}:TP=-1.5:LRA=11[aout]")
+        filter_parts.append(f"{a_main}{a_post}[aout]")
 
     # Subtitle handling: burn-in if libass subtitles filter is compiled, else soft-mux mov_text
     subtitle_mode = "none"
@@ -233,12 +268,17 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
     if proc.returncode != 0 or not out_video.is_file():
         raise RuntimeError(f"FFmpeg render failed: {proc.stderr.strip()}")
 
+    motion_clips = sum(1 for c in clips if c.get("motion", "punch_in" if c.get("zoom") else "none") != "none")
     manifest = {
         "ok": True,
         "rendered_at_utc": datetime.now(timezone.utc).isoformat(),
         "timeline_path": str(timeline_path),
         "output_video": str(out_video),
+        "edited_duration_seconds": round(total_dur, 3),
         "clip_count": len(clips),
+        "motion_clips_count": motion_clips,
+        "color_grade_applied": color_grade if color_applied else None,
+        "fade_in_out_seconds": [fade_in, fade_out] if apply_fades else [0.0, 0.0],
         "transition_used": "crossfade" if can_xfade else "cut",
         "subtitle_mode": subtitle_mode,
         "srt_path": str(srt_path) if srt_path else None,

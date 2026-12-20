@@ -15,8 +15,10 @@ SCENE_TIME_RE = re.compile(r"lavfi\.scd\.time[:=]\s*([0-9]+(?:\.[0-9]+)?)")
 MEAN_VOL_RE = re.compile(r"mean_volume:\s*([-+]?[0-9]+(?:\.[0-9]+)?)\s*dB")
 MAX_VOL_RE = re.compile(r"max_volume:\s*([-+]?[0-9]+(?:\.[0-9]+)?)\s*dB")
 SILENCE_DUR_RE = re.compile(r"silence_duration:\s*([0-9]+(?:\.[0-9]+)?)")
-YAVG_RE = re.compile(r"YAVG:([0-9]+(?:\.[0-9]+)?)")
-SATAVG_RE = re.compile(r"SATAVG:([0-9]+(?:\.[0-9]+)?)")
+YAVG_RE = re.compile(r"YAVG[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+YLOW_RE = re.compile(r"YLOW[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+YHIGH_RE = re.compile(r"YHIGH[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+SATAVG_RE = re.compile(r"SATAVG[:=]\s*([0-9]+(?:\.[0-9]+)?)")
 
 
 def _parse_fps(rate_str: str | None) -> float | None:
@@ -91,7 +93,7 @@ def _analyze_video_metrics(path: Path, ffmpeg: str, duration: float | None, has_
     v_proc = subprocess.run(
         [
             ffmpeg, "-hide_banner", "-i", str(path),
-            "-vf", "scdet=threshold=10,metadata=print,fps=1,signalstats,metadata=print",
+            "-vf", "scdet=threshold=8,metadata=print,fps=1,signalstats,metadata=print",
             "-an", "-f", "null", "-",
         ],
         capture_output=True, text=True, timeout=120,
@@ -99,7 +101,10 @@ def _analyze_video_metrics(path: Path, ffmpeg: str, duration: float | None, has_
     v_log = v_proc.stderr + "\n" + v_proc.stdout
     cut_times = sorted({round(float(m), 3) for m in SCENE_TIME_RE.findall(v_log)})
     y_vals = [float(v) for v in YAVG_RE.findall(v_log)]
+    y_lows = [float(v) for v in YLOW_RE.findall(v_log)]
+    y_highs = [float(v) for v in YHIGH_RE.findall(v_log)]
     sat_vals = [float(v) for v in SATAVG_RE.findall(v_log)]
+    spread_vals = [h - l for h, l in zip(y_highs, y_lows) if h >= l]
 
     shot_count = len(cut_times) + 1
     avg_shot = round(duration / shot_count, 2) if duration and shot_count > 0 else None
@@ -142,6 +147,7 @@ def _analyze_video_metrics(path: Path, ffmpeg: str, duration: float | None, has_
         "pacing": pacing,
         "visual_stats": {
             "avg_luma": round(statistics.mean(y_vals), 2) if y_vals else None,
+            "luma_spread": round(statistics.mean(spread_vals), 2) if spread_vals else None,
             "avg_saturation": round(statistics.mean(sat_vals), 2) if sat_vals else None,
         },
         "audio_profile": audio_info,
@@ -190,10 +196,26 @@ def analyze_reference(ref_path: Path, frames_dir: Path | None, max_frames: int) 
         "duration_seconds": basic["duration_seconds"],
     }
     if is_image:
+        v_proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", str(ref_path), "-vf", "signalstats,metadata=print", "-an", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=30,
+        )
+        v_log = v_proc.stderr + "\n" + v_proc.stdout
+        y_vals = [float(v) for v in YAVG_RE.findall(v_log)]
+        y_lows = [float(v) for v in YLOW_RE.findall(v_log)]
+        y_highs = [float(v) for v in YHIGH_RE.findall(v_log)]
+        sat_vals = [float(v) for v in SATAVG_RE.findall(v_log)]
+        spread_vals = [h - l for h, l in zip(y_highs, y_lows) if h >= l]
         profile.update({
             "pacing": "medium",
             "avg_shot_duration_seconds": None,
             "recommended_transition": "cut",
+            "recommended_motion": "gentle_push_in",
+            "visual_stats": {
+                "avg_luma": round(statistics.mean(y_vals), 2) if y_vals else None,
+                "luma_spread": round(statistics.mean(spread_vals), 2) if spread_vals else None,
+                "avg_saturation": round(statistics.mean(sat_vals), 2) if sat_vals else None,
+            },
             "sample_frames": [str(ref_path)],
         })
         return profile
@@ -201,6 +223,11 @@ def analyze_reference(ref_path: Path, frames_dir: Path | None, max_frames: int) 
     metrics = _analyze_video_metrics(ref_path, ffmpeg, basic["duration_seconds"], basic["has_audio"])
     profile.update(metrics)
     profile["recommended_transition"] = "cut" if metrics["pacing"] == "fast" else "crossfade"
+    profile["recommended_motion"] = (
+        "punch_in_and_push" if metrics["pacing"] == "fast"
+        else "gentle_push_in" if metrics["pacing"] == "medium"
+        else "subtle_push"
+    )
     profile["recommended_loudness_lufs"] = -14.0 if (
         metrics["audio_profile"].get("mean_volume_db") is not None
         and metrics["audio_profile"]["mean_volume_db"] > -18.0

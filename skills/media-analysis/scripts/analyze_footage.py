@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import shutil
+import statistics
 import subprocess
 from pathlib import Path
 
@@ -14,6 +15,10 @@ SILENCE_END_RE = re.compile(r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)\s*\|\s*silenc
 SCENE_TIME_RE = re.compile(r"lavfi\.scd\.time[:=]\s*([0-9]+(?:\.[0-9]+)?)")
 MEAN_VOL_RE = re.compile(r"mean_volume:\s*([-+]?[0-9]+(?:\.[0-9]+)?)\s*dB")
 MAX_VOL_RE = re.compile(r"max_volume:\s*([-+]?[0-9]+(?:\.[0-9]+)?)\s*dB")
+YAVG_RE = re.compile(r"YAVG[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+YLOW_RE = re.compile(r"YLOW[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+YHIGH_RE = re.compile(r"YHIGH[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+SATAVG_RE = re.compile(r"SATAVG[:=]\s*([0-9]+(?:\.[0-9]+)?)")
 
 
 def _probe_duration_and_audio(path: Path, ffprobe: str) -> tuple[float, bool]:
@@ -74,12 +79,30 @@ def analyze_footage(path: Path, silence_noise: str, silence_min: float, pad: flo
     silences: list[dict] = []
     mean_vol = None
     max_vol = None
+    resolved_noise = silence_noise
 
     if has_audio:
+        vdet = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", str(path), "-af", "volumedetect", "-vn", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=180,
+        )
+        vdet_log = vdet.stderr + "\n" + vdet.stdout
+        m_mean = MEAN_VOL_RE.search(vdet_log)
+        m_max = MAX_VOL_RE.search(vdet_log)
+        mean_vol = float(m_mean.group(1)) if m_mean else None
+        max_vol = float(m_max.group(1)) if m_max else None
+
+        if silence_noise == "auto":
+            if mean_vol is not None:
+                thresh = max(-38.0, min(-20.0, mean_vol - 10.0))
+                resolved_noise = f"{thresh:.1f}dB"
+            else:
+                resolved_noise = "-30dB"
+
         a_proc = subprocess.run(
             [
                 ffmpeg, "-hide_banner", "-i", str(path),
-                "-af", f"silencedetect=noise={silence_noise}:d={silence_min},volumedetect",
+                "-af", f"silencedetect=noise={resolved_noise}:d={silence_min}",
                 "-vn", "-f", "null", "-",
             ],
             capture_output=True, text=True, timeout=180,
@@ -104,17 +127,22 @@ def analyze_footage(path: Path, silence_noise: str, silence_min: float, pad: flo
                 "end": round(duration, 3),
                 "duration": round(duration - pending_start, 3),
             })
-        m_mean = MEAN_VOL_RE.search(a_log)
-        m_max = MAX_VOL_RE.search(a_log)
-        mean_vol = float(m_mean.group(1)) if m_mean else None
-        max_vol = float(m_max.group(1)) if m_max else None
 
     v_proc = subprocess.run(
-        [ffmpeg, "-hide_banner", "-i", str(path), "-vf", "scdet=threshold=12,metadata=print", "-an", "-f", "null", "-"],
+        [
+            ffmpeg, "-hide_banner", "-i", str(path),
+            "-vf", "scdet=threshold=12,metadata=print,fps=1,signalstats,metadata=print",
+            "-an", "-f", "null", "-",
+        ],
         capture_output=True, text=True, timeout=180,
     )
     v_log = v_proc.stderr + "\n" + v_proc.stdout
     scene_cuts = sorted({round(float(m), 3) for m in SCENE_TIME_RE.findall(v_log)})
+    y_vals = [float(v) for v in YAVG_RE.findall(v_log)]
+    y_lows = [float(v) for v in YLOW_RE.findall(v_log)]
+    y_highs = [float(v) for v in YHIGH_RE.findall(v_log)]
+    sat_vals = [float(v) for v in SATAVG_RE.findall(v_log)]
+    spread_vals = [h - l for h, l in zip(y_highs, y_lows) if h >= l]
     keep_segments = _compute_keep_segments(duration, silences, pad, min_keep)
 
     return {
@@ -122,7 +150,13 @@ def analyze_footage(path: Path, silence_noise: str, silence_min: float, pad: flo
         "footage_path": str(path),
         "duration_seconds": round(duration, 3),
         "has_audio": has_audio,
+        "silence_threshold_used": resolved_noise if has_audio else None,
         "audio_stats": {"mean_volume_db": mean_vol, "max_volume_db": max_vol},
+        "visual_stats": {
+            "avg_luma": round(statistics.mean(y_vals), 2) if y_vals else None,
+            "luma_spread": round(statistics.mean(spread_vals), 2) if spread_vals else None,
+            "avg_saturation": round(statistics.mean(sat_vals), 2) if sat_vals else None,
+        },
         "silent_intervals": silences,
         "scene_change_timestamps": scene_cuts,
         "keep_segments": keep_segments,
@@ -132,8 +166,10 @@ def analyze_footage(path: Path, silence_noise: str, silence_min: float, pad: flo
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, help="Path to the raw footage file.")
-    parser.add_argument("--silence-noise", default="-32dB", help="Silence threshold in dB (default: -32dB).")
-    parser.add_argument("--silence-min", type=float, default=0.6, help="Minimum silence duration in seconds.")
+    parser.add_argument("--silence-noise", default="auto",
+                        help="Silence threshold in dB or 'auto' (adaptive from mean_volume, default: auto).")
+    parser.add_argument("--silence-min", type=float, default=0.45,
+                        help="Minimum silence duration in seconds (default: 0.45).")
     parser.add_argument("--pad", type=float, default=0.12, help="Padding in seconds kept around speech edges.")
     parser.add_argument("--min-keep", type=float, default=0.4, help="Minimum kept segment duration in seconds.")
     parser.add_argument("--out", default=None, help="Optional path to write analysis JSON.")

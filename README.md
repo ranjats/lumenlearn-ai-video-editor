@@ -94,7 +94,7 @@ Open Antigravity and check **Plugins / Customizations > Installed** for **LumenL
 
 ## Step 2: Initialize Your Video Project Workspace
 
-1. **Create or open a separate folder for your video project** in Antigravity (do **not** use the plugin's own directory as your video workspace).
+1. **Create or open a separate folder for your video project** in Antigravity (close the cloned `lumenlearn-ai-video-editor` plugin folder first — `/lumenlearn-ai-video-editor:install` intentionally refuses to run inside the plugin directory itself).
 2. Run:
    ```text
    /lumenlearn-ai-video-editor:install
