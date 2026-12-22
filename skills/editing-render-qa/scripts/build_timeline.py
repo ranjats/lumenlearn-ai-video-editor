@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an editable timeline.json from footage analysis, reference style, and workspace assets."""
+"""Build an editable timeline.json from footage analysis, reference style, layouts, and assets."""
 from __future__ import annotations
 
 import argparse
@@ -14,6 +14,14 @@ from pathlib import Path
 SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 DEFAULT_MOTIONS = ["push_in", "pan_right", "punch_in", "pull_out"]
 DEFAULT_TRANSITIONS = ["smoothleft", "dissolve", "zoomin", "fade"]
+LAYOUT_CHOICES = (
+    "single",
+    "split_vertical",
+    "split_horizontal",
+    "pip_bottom_right",
+    "pip_bottom_left",
+    "pip_top_right",
+)
 
 
 def _safe_project_name(raw: str) -> str:
@@ -82,10 +90,27 @@ def _motion_params(motion: str, pacing: str) -> float:
     if motion == "none":
         return 1.0
     if motion == "punch_in":
-        return 1.18 if pacing == "fast" else 1.14
+        return 1.24 if pacing == "fast" else 1.20
     if motion in ("push_in", "pull_out", "pan_left", "pan_right"):
-        return 1.16 if pacing == "fast" else 1.12
-    return 1.12
+        return 1.22 if pacing == "fast" else 1.18
+    return 1.18
+
+
+def _merge_short_segments(segments: list[dict], min_len: float = 1.4) -> list[dict]:
+    """Merge micro-segments so xfade transitions and motion beats never get skipped."""
+    if len(segments) <= 1:
+        return segments
+    merged: list[dict] = []
+    for seg in segments:
+        s = float(seg["start"])
+        e = float(seg["end"])
+        if merged and ((e - s) < min_len or (merged[-1]["end"] - merged[-1]["start"]) < min_len):
+            if abs(s - merged[-1]["end"]) <= 0.8:
+                merged[-1]["end"] = e
+                continue
+        if (e - s) >= 0.9 or not merged:
+            merged.append({"start": s, "end": e})
+    return merged
 
 
 def _split_long_segment(
@@ -95,10 +120,15 @@ def _split_long_segment(
     pacing: str,
     motion_seq: list[str],
     beat_offset: int,
+    force_split_min: float = 3.0,
 ) -> list[dict]:
     """Split a continuous segment into paced visual beats matching reference rhythm."""
     dur = end - start
-    if dur <= max_len or max_len <= 0:
+    effective_max = max_len
+    if dur >= force_split_min and dur <= max_len:
+        effective_max = max(1.5, dur / 2.0)
+
+    if dur <= effective_max or effective_max <= 0:
         motion = motion_seq[beat_offset % len(motion_seq)]
         return [{
             "start": round(start, 3),
@@ -113,8 +143,8 @@ def _split_long_segment(
     cur = start
     idx = beat_offset
     while cur < end - 0.35:
-        nxt = min(end, cur + max_len)
-        if end - nxt < 1.1:
+        nxt = min(end, cur + effective_max)
+        if end - nxt < 1.3:
             nxt = end
         motion = motion_seq[idx % len(motion_seq)]
         parts.append({
@@ -156,11 +186,42 @@ def _parse_sticker_spec(raw: str, edited_dur: float, idx: int, total_stickers: i
     }
 
 
+def _parse_callout_spec(raw: str, edited_dur: float, idx: int, total: int, aspect_ratio: str) -> dict:
+    """Parse `<headline>|<subtext>@<start>-<end>` (subtext and @window optional) into callout_card."""
+    if "@" in raw:
+        text_part, win = raw.rsplit("@", 1)
+        st_s, en_s = win.split("-", 1)
+        st, en = float(st_s), float(en_s)
+    else:
+        text_part = raw
+        slot = max(1.5, (edited_dur - 0.6) / max(1, total))
+        st = round(0.5 + idx * slot, 3)
+        en = round(min(edited_dur - 0.2, st + min(3.4, slot * 0.85)), 3)
+
+    if "|" in text_part:
+        headline, subtext = [p.strip() for p in text_part.split("|", 1)]
+    else:
+        headline, subtext = text_part.strip(), ""
+
+    return {
+        "type": "callout_card",
+        "headline": headline,
+        "subtext": subtext,
+        "text": f"{headline} — {subtext}" if subtext else headline,
+        "start": max(0.0, round(st, 3)),
+        "end": max(0.3, round(en, 3)),
+        "position": "top" if aspect_ratio == "9:16" else "bottom_left",
+        "animation": "slide_up",
+    }
+
+
 def build_timeline(
     workspace: Path,
     project_name: str,
     footage_paths: list[Path],
     broll_paths: list[Path],
+    secondary_path: Path | None,
+    layout_mode: str,
     ref_profile: dict | None,
     footage_analyses: list[dict],
     subtitles_path: Path | None,
@@ -169,11 +230,15 @@ def build_timeline(
     logo_path: Path | None,
     logo_position: str,
     sticker_specs: list[str],
+    callout_specs: list[str],
     sfx_paths: list[Path],
     fit_mode: str | None,
     title_text: str | None,
 ) -> dict:
     """Create a structured, editable timeline dictionary guided by the reference profile."""
+    if layout_mode != "single" and not secondary_path:
+        raise ValueError(f"Layout '{layout_mode}' requires --secondary <video-path>.")
+
     pacing = (ref_profile or {}).get("pacing", "medium")
     target_w = int((ref_profile or {}).get("target_width") or 1920)
     target_h = int((ref_profile or {}).get("target_height") or 1080)
@@ -184,14 +249,14 @@ def build_timeline(
     if fit_mode is None:
         fit_mode = "cover" if aspect_ratio in ("9:16", "1:1", "4:5") else "contain"
 
-    trans_dur = 0.35 if pacing == "fast" else (0.45 if pacing == "medium" else 0.55)
+    base_trans_dur = 0.35 if pacing == "fast" else (0.45 if pacing == "medium" else 0.50)
     avg_shot = (ref_profile or {}).get("avg_shot_duration_seconds")
     if pacing == "fast":
-        max_beat = max(2.2, min(3.5, float(avg_shot or 2.6)))
+        max_beat = max(2.0, min(3.2, float(avg_shot or 2.4)))
     elif pacing == "medium":
-        max_beat = max(3.5, min(6.0, float(avg_shot or 4.5)))
+        max_beat = max(3.0, min(5.0, float(avg_shot or 3.8)))
     else:
-        max_beat = max(6.5, min(10.0, float(avg_shot or 8.0)))
+        max_beat = max(4.5, min(7.0, float(avg_shot or 5.5)))
 
     motion_seq = (ref_profile or {}).get("recommended_motion_sequence") or DEFAULT_MOTIONS
     transitions = (ref_profile or {}).get("recommended_transitions") or DEFAULT_TRANSITIONS
@@ -214,7 +279,7 @@ def build_timeline(
         if dur_val:
             raw_total_dur += float(dur_val)
         if analysis and analysis.get("keep_segments"):
-            raw_segs = analysis["keep_segments"]
+            raw_segs = _merge_short_segments(analysis["keep_segments"], min_len=1.4)
         elif dur_val:
             raw_segs = [{"start": 0.0, "end": float(dur_val)}]
         else:
@@ -238,7 +303,6 @@ def build_timeline(
                     "zoom_factor": b["zoom_factor"],
                 })
 
-    # Interleave optional B-roll clips cleanly between main beats
     broll_clips: list[dict] = []
     for b_idx, bp in enumerate(broll_paths):
         b_dur = _probe_duration(bp)
@@ -276,10 +340,9 @@ def build_timeline(
         c["id"] = f"clip_{i + 1:03d}"
         c["transition_after"] = transitions[i % len(transitions)] if i < len(clips) - 1 else "none"
 
-    can_xfade = (
-        len(clips) > 1
-        and all(c["duration"] >= trans_dur * 2.5 for c in clips)
-    )
+    min_clip_dur = min(c["duration"] for c in clips)
+    trans_dur = round(min(base_trans_dur, max(0.15, min_clip_dur * 0.35)), 3)
+    can_xfade = len(clips) > 1 and min_clip_dur >= 0.75 and trans_dur >= 0.15
     transition_mode = "xfade" if can_xfade else "cut"
 
     color_grade = _compute_color_grade(ref_profile, footage_analyses)
@@ -287,7 +350,6 @@ def build_timeline(
     edited_dur = round(max(0.0, sum(c["duration"] for c in clips) - overlap_total), 3)
     trimmed_silence = round(max(0.0, raw_total_dur - sum(c["duration"] for c in main_clips)), 3) if raw_total_dur > 0 else 0.0
 
-    # Place transition SFX events automatically at cut/xfade boundaries
     sfx_events: list[dict] = []
     if sfx_paths and len(clips) > 1:
         cum = 0.0
@@ -314,6 +376,8 @@ def build_timeline(
             "position": "bottom" if aspect_ratio != "9:16" else "top",
             "animation": "slide_up",
         })
+    for idx, spec in enumerate(callout_specs):
+        overlays.append(_parse_callout_spec(spec, edited_dur, idx, len(callout_specs), aspect_ratio))
     for idx, spec in enumerate(sticker_specs):
         overlays.append(_parse_sticker_spec(spec, edited_dur, idx, len(sticker_specs)))
 
@@ -326,12 +390,18 @@ def build_timeline(
             "opacity": 0.85,
         }
 
+    layout_cfg = {
+        "mode": layout_mode,
+        "secondary_source": str(secondary_path.resolve()) if secondary_path else None,
+        "pip_width_ratio": 0.32,
+    }
+
     output_video = workspace / "edited-videos" / project_name / "final.mp4"
     subtitles_dir = workspace / "subtitles" / project_name
     logs_dir = workspace / "logs" / project_name
 
     return {
-        "schema_version": "1.3",
+        "schema_version": "1.4",
         "project_name": project_name,
         "workspace": str(workspace),
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -352,6 +422,7 @@ def build_timeline(
             "motion_clip_count": sum(1 for c in clips if c["motion"] != "none"),
             "transition_count": (len(clips) - 1) if can_xfade else 0,
             "sfx_count": len(sfx_events),
+            "layout_mode": layout_mode,
         },
         "render_settings": {
             "target_width": target_w,
@@ -371,6 +442,7 @@ def build_timeline(
             "loudness_lufs": loudness_lufs,
             "burn_subtitles": True,
         },
+        "layout": layout_cfg,
         "audio_tracks": {
             "keep_source_audio": True,
             "source_audio_gain": 0.35 if voiceover_path else 1.0,
@@ -410,6 +482,10 @@ def main() -> int:
                         help="Path to raw footage file (repeat for multi-clip combine).")
     parser.add_argument("--broll", action="append", default=[],
                         help="Optional B-roll cutaway video clip (repeatable).")
+    parser.add_argument("--secondary", default=None,
+                        help="Secondary video for split-screen or PiP layouts (speaker cam or screen recording).")
+    parser.add_argument("--layout", choices=LAYOUT_CHOICES, default="single",
+                        help="Video frame layout mode (default: single).")
     parser.add_argument("--footage-analysis", action="append", default=[],
                         help="Path to JSON output from analyze_footage.py (repeat matching --footage).")
     parser.add_argument("--reference-profile", default=None,
@@ -422,6 +498,8 @@ def main() -> int:
                         default="top_right", help="Corner position for logo watermark.")
     parser.add_argument("--sticker", action="append", default=[],
                         help="Optional PNG/image overlay from assets/ as <path> or <path>@<start>-<end>.")
+    parser.add_argument("--callout", action="append", default=[],
+                        help="Optional animated pop-up callout card as '<headline>|<subtext>@<start>-<end>'.")
     parser.add_argument("--sfx", action="append", default=[],
                         help="Optional transition sound effect audio file from sound/ (repeatable).")
     parser.add_argument("--title", default=None, help="Optional animated title/lower-third overlay text.")
@@ -454,6 +532,10 @@ def main() -> int:
             if not fp.is_file():
                 raise FileNotFoundError(f"Media file not found: {fp}")
 
+        sec_path = Path(args.secondary).expanduser().resolve() if args.secondary else None
+        if sec_path and not sec_path.is_file():
+            raise FileNotFoundError(f"Secondary layout video not found: {sec_path}")
+
         logo_path = Path(args.logo).expanduser().resolve() if args.logo else None
         if logo_path and not logo_path.is_file():
             raise FileNotFoundError(f"Logo file not found: {logo_path}")
@@ -465,10 +547,10 @@ def main() -> int:
         vo_path = Path(args.voiceover).expanduser().resolve() if args.voiceover else None
 
         timeline = build_timeline(
-            workspace, project_name, footage_paths, broll_paths, ref_profile,
-            [a for a in analyses if a is not None],
+            workspace, project_name, footage_paths, broll_paths, sec_path, args.layout,
+            ref_profile, [a for a in analyses if a is not None],
             sub_path, music_path, vo_path, logo_path, args.logo_position,
-            args.sticker, sfx_paths, args.fit_mode, args.title,
+            args.sticker, args.callout, sfx_paths, args.fit_mode, args.title,
         )
         project_dir.mkdir(parents=True, exist_ok=True)
         timeline_path.write_text(json.dumps(timeline, indent=2), encoding="utf-8")
@@ -479,6 +561,7 @@ def main() -> int:
             "summary_vs_raw": timeline["summary_vs_raw"],
             "color_grade": timeline["render_settings"]["color_grade"],
             "effects": timeline["render_settings"]["effects"],
+            "layout": timeline["layout"],
             "logo_configured": bool(timeline["logo"]),
             "overlays_configured": len(timeline["overlays"]),
             "final_video": timeline["outputs"]["final_video"],

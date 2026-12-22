@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render an editable LumenLearn timeline.json with transitions, motion, effects, assets, and SFX."""
+"""Render an editable LumenLearn timeline.json with transitions, motion, layouts, effects, and overlays."""
 from __future__ import annotations
 
 import argparse
@@ -48,7 +48,7 @@ def _build_video_filter(idx: int, clip: dict, width: int, height: int, fps: int,
     motion = clip.get("motion")
     if motion is None:
         motion = "punch_in" if clip.get("zoom") else "none"
-    zoom_factor = float(clip.get("zoom_factor", 1.14))
+    zoom_factor = float(clip.get("zoom_factor", 1.18))
 
     if fit_mode == "cover":
         scale_crop = (
@@ -195,6 +195,47 @@ def _render_text_overlay_png(ov: dict, width: int, height: int, out_png: Path) -
     from PIL import Image, ImageDraw  # type: ignore
 
     ov_type = ov.get("type", "lower_third")
+    if ov_type == "callout_card":
+        headline = str(ov.get("headline") or ov.get("text", "")).strip()
+        subtext = str(ov.get("subtext", "")).strip()
+        h_size = max(22, int(height * 0.044))
+        s_size = max(16, int(height * 0.028))
+        h_font = _load_pil_font(h_size)
+        s_font = _load_pil_font(s_size)
+
+        dummy = Image.new("RGBA", (10, 10))
+        d0 = ImageDraw.Draw(dummy)
+        max_w = int(width * 0.72)
+        h_wrap = _wrap_text(d0, headline, h_font, max_w)
+        h_box = d0.multiline_textbbox((0, 0), h_wrap, font=h_font, spacing=5)
+        hw, hh = h_box[2] - h_box[0], h_box[3] - h_box[1]
+
+        sw, sh, s_wrap, s_box = 0, 0, "", (0, 0, 0, 0)
+        if subtext:
+            s_wrap = _wrap_text(d0, subtext, s_font, max_w)
+            s_box = d0.multiline_textbbox((0, 0), s_wrap, font=s_font, spacing=4)
+            sw, sh = s_box[2] - s_box[0], s_box[3] - s_box[1]
+
+        pad_x = max(24, int(h_size * 0.8))
+        pad_y = max(16, int(h_size * 0.55))
+        accent_w = 10
+        gap = 8 if subtext else 0
+        box_w = min(width - 24, max(hw, sw) + pad_x * 2 + accent_w)
+        box_h = hh + sh + gap + pad_y * 2
+
+        img = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle([(0, 0), (box_w - 1, box_h - 1)], radius=18,
+                               fill=(16, 20, 32, 232), outline=(255, 90, 54, 210), width=2)
+        draw.rounded_rectangle([(0, 0), (accent_w + 4, box_h - 1)], radius=8, fill=(255, 90, 54, 255))
+        draw.multiline_text((pad_x + accent_w - h_box[0], pad_y - h_box[1]),
+                            h_wrap, font=h_font, fill=(255, 255, 255, 255), spacing=5)
+        if subtext:
+            draw.multiline_text((pad_x + accent_w - s_box[0], pad_y + hh + gap - s_box[1]),
+                                s_wrap, font=s_font, fill=(210, 222, 240, 255), spacing=4)
+        img.save(out_png, format="PNG")
+        return
+
     font_size = max(20, int(height * (0.042 if ov_type == "caption" else 0.045)))
     font = _load_pil_font(font_size)
 
@@ -286,6 +327,13 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
     loudness = float(rs.get("loudness_lufs", -16.0))
     burn_subs_requested = bool(rs.get("burn_subtitles", True))
 
+    layout_cfg = tl.get("layout") or {}
+    layout_mode = layout_cfg.get("mode", "single")
+    sec_source = Path(layout_cfg["secondary_source"]).expanduser().resolve() if layout_cfg.get("secondary_source") else None
+    pip_ratio = float(layout_cfg.get("pip_width_ratio", 0.32))
+    if layout_mode != "single" and (not sec_source or not sec_source.is_file()):
+        raise FileNotFoundError(f"Layout '{layout_mode}' requires existing secondary_source: {sec_source}")
+
     audio_cfg = tl.get("audio_tracks", {})
     src_gain = float(audio_cfg.get("source_audio_gain", 1.0)) if audio_cfg.get("keep_source_audio", True) else 0.0
     vo_path = Path(audio_cfg["voiceover_path"]) if audio_cfg.get("voiceover_path") else None
@@ -344,7 +392,7 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
             transition_mode in ("xfade", "crossfade")
             and len(clips) > 1
             and trans_dur > 0
-            and all(_clip_effective_duration(c) >= (trans_dur * 2.5) for c in clips)
+            and all(_clip_effective_duration(c) >= (trans_dur * 2.2) for c in clips)
         )
 
         transitions_applied: list[str] = []
@@ -373,6 +421,55 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
             filter_parts.append(f"{concat_inputs}concat=n={len(clips)}:v=1:a=1[vcat][acat]")
             v_main, a_main = "[vcat]", "[acat]"
             total_dur = sum(_clip_effective_duration(c) for c in clips)
+
+        # Apply split-screen or Picture-in-Picture layout when configured
+        if layout_mode != "single" and sec_source is not None:
+            cmd.extend(["-stream_loop", "-1", "-t", f"{total_dur:.3f}", "-i", str(sec_source)])
+            sec_in = next_input_idx
+            next_input_idx += 1
+
+            if layout_mode == "split_vertical":
+                h_top = (height // 2) // 2 * 2
+                h_bot = (height - h_top) // 2 * 2
+                filter_parts.append(
+                    f"{v_main}scale={width}:{h_top}:force_original_aspect_ratio=increase,"
+                    f"crop={width}:{h_top},setsar=1,format=yuv420p[vtop]"
+                )
+                filter_parts.append(
+                    f"[{sec_in}:v]trim=0:{total_dur:.3f},setpts=PTS-STARTPTS,"
+                    f"scale={width}:{h_bot}:force_original_aspect_ratio=increase,"
+                    f"crop={width}:{h_bot},fps={fps},setsar=1,format=yuv420p[vbot]"
+                )
+                filter_parts.append("[vtop][vbot]vstack=inputs=2,format=yuv420p[vlayout]")
+                v_main = "[vlayout]"
+            elif layout_mode == "split_horizontal":
+                w_left = (width // 2) // 2 * 2
+                w_right = (width - w_left) // 2 * 2
+                filter_parts.append(
+                    f"{v_main}scale={w_left}:{height}:force_original_aspect_ratio=increase,"
+                    f"crop={w_left}:{height},setsar=1,format=yuv420p[vleft]"
+                )
+                filter_parts.append(
+                    f"[{sec_in}:v]trim=0:{total_dur:.3f},setpts=PTS-STARTPTS,"
+                    f"scale={w_right}:{height}:force_original_aspect_ratio=increase,"
+                    f"crop={w_right}:{height},fps={fps},setsar=1,format=yuv420p[vright]"
+                )
+                filter_parts.append("[vleft][vright]hstack=inputs=2,format=yuv420p[vlayout]")
+                v_main = "[vlayout]"
+            else:
+                pip_w = max(120, int(width * pip_ratio) // 2 * 2)
+                pip_h = max(90, int(pip_w * 9 / 16) // 2 * 2)
+                pos_key = layout_mode.replace("pip_", "")
+                px, py = _overlay_xy_expr(pos_key, "none", 0.0)
+                filter_parts.append(
+                    f"[{sec_in}:v]trim=0:{total_dur:.3f},setpts=PTS-STARTPTS,"
+                    f"scale={pip_w}:{pip_h}:force_original_aspect_ratio=increase,"
+                    f"crop={pip_w}:{pip_h},pad=iw+8:ih+8:4:4:0xFF5A36,fps={fps},setsar=1,format=yuv420p[vpip]"
+                )
+                filter_parts.append(
+                    f"{v_main}[vpip]overlay=x='{px}':y={py}:shortest=1,format=yuv420p[vlayout]"
+                )
+                v_main = "[vlayout]"
 
         # Post-processing: color grade, sharpen, vignette, fades
         v_post: list[str] = []
@@ -420,7 +517,7 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
             v_main = "[vwithlogo]"
             logo_applied = True
 
-        # Subtitles + animated overlays (text overlays use Pillow; image_overlay works with pure FFmpeg)
+        # Subtitles + animated overlays (text/callout cards use Pillow; image_overlay works with pure FFmpeg)
         libass_available = _ffmpeg_has_filter(ffmpeg, "subtitles")
         overlays = list(tl.get("overlays") or [])
         subtitle_mode = "none"
@@ -443,6 +540,7 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
                 next_input_idx += 1
 
         text_overlays_rendered = 0
+        callout_cards_rendered = 0
         image_overlays_rendered = 0
         overlays_skipped_missing_pillow = 0
 
@@ -478,7 +576,7 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
                 image_overlays_rendered += 1
                 continue
 
-            text = str(ov.get("text", "")).strip()
+            text = str(ov.get("headline") or ov.get("text", "")).strip()
             if not text:
                 continue
             if not has_pillow:
@@ -505,6 +603,8 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
             )
             v_main = out_lbl
             text_overlays_rendered += 1
+            if ov_type == "callout_card":
+                callout_cards_rendered += 1
 
         # Mix voiceover, background music, and transition SFX
         mix_labels = [a_main]
@@ -581,6 +681,7 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
         "timeline_path": str(timeline_path),
         "output_video": str(out_video),
         "edited_duration_seconds": round(total_dur, 3),
+        "layout_mode": layout_mode,
         "clip_count": len(clips),
         "motion_clips_count": motion_clips,
         "transitions_applied": transitions_applied,
@@ -594,6 +695,7 @@ def render_timeline(timeline_path: Path, overwrite: bool) -> dict:
         "logo_applied": logo_applied,
         "overlays_rendered": text_overlays_rendered + image_overlays_rendered,
         "text_overlays_rendered": text_overlays_rendered,
+        "callout_cards_rendered": callout_cards_rendered,
         "image_overlays_rendered": image_overlays_rendered,
         "overlays_skipped_missing_pillow": overlays_skipped_missing_pillow,
         "sfx_events_mixed": sfx_mixed,

@@ -94,7 +94,7 @@ def _analyze_video_metrics(path: Path, ffmpeg: str, duration: float | None, has_
     v_proc = subprocess.run(
         [
             ffmpeg, "-hide_banner", "-i", str(path),
-            "-vf", "scdet=threshold=8,metadata=print,fps=1,signalstats,metadata=print",
+            "-vf", "scdet=threshold=5,metadata=print,fps=1,signalstats,metadata=print",
             "-an", "-f", "null", "-",
         ],
         capture_output=True, text=True, timeout=120,
@@ -115,9 +115,9 @@ def _analyze_video_metrics(path: Path, ffmpeg: str, duration: float | None, has_
 
     if avg_shot is None:
         pacing = "medium"
-    elif avg_shot < 3.0:
+    elif avg_shot < 3.0 or (avg_mafd is not None and avg_mafd >= 6.0):
         pacing = "fast"
-    elif avg_shot <= 7.0:
+    elif avg_shot <= 7.0 or (avg_mafd is not None and avg_mafd >= 2.5):
         pacing = "medium"
     else:
         pacing = "slow"
